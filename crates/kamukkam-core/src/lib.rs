@@ -12,6 +12,7 @@
 
 mod anchor;
 mod backend;
+mod cache;
 mod crypto;
 mod error;
 #[cfg(test)]

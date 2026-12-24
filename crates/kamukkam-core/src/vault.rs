@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -11,7 +12,9 @@ use object_store::{ObjectStore, path::Path};
 use crate::{
     Anchor, Bundle, BundleName, Error, FORMAT, Fingerprint, IdentityEntry, IdentityKey,
     IdentityStatus, Label, PublicIdentity, RecipientRef, Registry, Result, Revision, RevisionInfo,
-    Scope, Secrets, Seen, Stream, Witness, crypto,
+    Scope, Secrets, Seen, Stream, Witness,
+    cache::Cache,
+    crypto,
     log::{Created, RevisionLog},
     model::{self, Kind, Payload, Signed, StoreId},
 };
@@ -114,6 +117,13 @@ impl Vault {
 
     pub fn public(&self) -> &PublicIdentity {
         &self.public
+    }
+
+    /// Keeps copies of the newest encrypted objects in a directory. They save
+    /// requests, and make [`Self::cached_bundle`] possible.
+    pub fn with_cache(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.log.set_cache(Cache::new(directory.into()));
+        self
     }
 
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -261,6 +271,25 @@ impl Vault {
     /// The current revision of a bundle, or `None` if it does not exist.
     pub async fn bundle(&self, name: &BundleName) -> Result<Option<Bundle>> {
         Ok(self.bundle_and_registry(name).await?.0)
+    }
+
+    /// The last revision this machine accepted, without contacting the store.
+    ///
+    /// It has passed the same checks as any other, but there may be a newer one,
+    /// and this identity may have been removed since.
+    pub fn cached_bundle(&self, name: &BundleName) -> Result<Option<Bundle>> {
+        let stream = Stream::Bundle(name.clone());
+        let (Some((revision, bytes)), Some((registry_revision, registry))) = (
+            self.log.cached(&stream)?,
+            self.log.cached(&Stream::Registry)?,
+        ) else {
+            return Ok(None);
+        };
+        let registry: Signed<Registry> =
+            self.open(&Stream::Registry, registry_revision, &registry)?;
+        let signed = self.open(&stream, revision, &bytes)?;
+        Bundle::check_signer(&signed, &registry.payload)?;
+        Ok(Some(signed.payload))
     }
 
     /// A specific revision of a bundle, which may be an old one.

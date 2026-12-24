@@ -50,7 +50,7 @@ async fn set(path: SecretPath, source: Source, recipients: Recipients) -> Result
     // keep it out of logs.
     if source.dash.as_deref().is_some_and(|dash| dash != "-") {
         bail!(
-            "a value on the command line would stay in your shell history; leave it out to be asked, or pipe it in: pbpaste | kamukkam secret set {} -",
+            "a value on the command line would stay in your shell history; leave it out to be asked, or pipe it in: pbpaste | kmk secret set {} -",
             path.key
         );
     }
@@ -340,7 +340,7 @@ fn report(name: &BundleName, outcome: &WriteOutcome) {
     }
     for label in &outcome.pending_recipients {
         eprintln!(
-            "{label} was just added and cannot read {name} yet; run `kamukkam secret reencrypt {name}`"
+            "{label} was just added and cannot read {name} yet; run `kmk secret reencrypt {name}`"
         );
     }
 }

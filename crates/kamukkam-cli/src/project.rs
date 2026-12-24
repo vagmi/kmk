@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use kamukkam_core::{BundleName, StoreUrl};
+use kamukkam_core::{Anchor, BundleName, StoreUrl};
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "kamukkam.toml";
@@ -16,7 +16,9 @@ pub struct Project {
     pub path: PathBuf,
     pub store: StoreUrl,
     pub bundle: BundleName,
-    /// The file exactly as it is, so that approval can cover all of it.
+    /// Lets a new machine trust the store without being given a code.
+    pub trust: Option<Anchor>,
+    /// The file exactly as it is.
     pub text: String,
 }
 
@@ -29,6 +31,8 @@ struct Contents {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     region: Option<String>,
     bundle: BundleName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust: Option<String>,
 }
 
 impl Project {
@@ -60,6 +64,11 @@ impl Project {
             )
             .with_context(invalid)?,
             bundle: contents.bundle,
+            trust: contents
+                .trust
+                .map(|code| code.parse())
+                .transpose()
+                .with_context(invalid)?,
             text,
         }))
     }
@@ -82,20 +91,38 @@ impl Project {
                 endpoint: store.endpoint().map(str::to_owned),
                 region: store.region().map(str::to_owned),
                 bundle: bundle.clone(),
+                trust: None,
             })?,
             store: store.clone(),
             bundle: bundle.clone(),
+            trust: None,
         })
     }
 
-    /// Creates the file unless it is already there. Returns whether it did.
-    pub fn write(&self) -> Result<bool> {
-        if self.path.exists() {
+    /// Saves a newer trust code, creating the file if necessary. Keeps comments
+    /// and everything else as they are. Returns whether anything changed.
+    pub fn record_trust(&mut self, code: &Anchor) -> Result<bool> {
+        // Someone may have changed the file since it was read.
+        if let Some(current) = Self::read(&self.path)? {
+            *self = current;
+        }
+        if let Some(current) = &self.trust
+            && current.revision() >= code.revision()
+        {
             return Ok(false);
         }
-        fs::write(&self.path, &self.text)
-            .with_context(|| format!("cannot write {}", self.path.display()))?;
+        self.replace_trust(code)?;
         Ok(true)
+    }
+
+    /// Saves the trust code of a store that was just created, whatever was there.
+    pub fn replace_trust(&mut self, code: &Anchor) -> Result<()> {
+        let mut document: toml_edit::DocumentMut = self.text.parse()?;
+        document["trust"] = toml_edit::value(code.to_string());
+        self.text = document.to_string();
+        self.trust = Some(code.clone());
+        fs::write(&self.path, &self.text)
+            .with_context(|| format!("cannot write {}", self.path.display()))
     }
 }
 

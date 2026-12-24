@@ -7,7 +7,9 @@ use object_store::{
     Error as StoreError, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, path::Path,
 };
 
-use crate::{BundleName, Error, Result, Revision, Seen, Stream, Witness, crypto::sha256};
+use crate::{
+    BundleName, Error, Result, Revision, Seen, Stream, Witness, cache::Cache, crypto::sha256,
+};
 
 /// Far above any sensible bundle. Stops a hostile object from exhausting memory.
 const MAX_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
@@ -35,6 +37,7 @@ pub(crate) struct RevisionLog {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     witness: Arc<dyn Witness>,
+    cache: Option<Cache>,
 }
 
 impl RevisionLog {
@@ -43,7 +46,22 @@ impl RevisionLog {
             store,
             prefix,
             witness,
+            cache: None,
         }
+    }
+
+    pub fn set_cache(&mut self, cache: Cache) {
+        self.cache = Some(cache);
+    }
+
+    /// The revision this machine last accepted, if it still has a copy.
+    pub fn cached(&self, stream: &Stream) -> Result<Option<(Revision, Bytes)>> {
+        let (Some(cache), Some(seen)) = (&self.cache, self.witness.get(stream)?) else {
+            return Ok(None);
+        };
+        Ok(cache
+            .get(stream, &seen)
+            .map(|bytes| (seen.revision, bytes.into())))
     }
 
     fn directory(&self, stream: &Stream) -> Path {
@@ -138,6 +156,12 @@ impl RevisionLog {
 
     /// Fetches a revision. The caller must validate it, then call [`Self::accept`].
     pub async fn read(&self, stream: &Stream, revision: Revision) -> Result<Bytes> {
+        // Revisions never change, so a copy known to be good saves a request.
+        if let Some((cached, bytes)) = self.cached(stream)?
+            && cached == revision
+        {
+            return Ok(bytes);
+        }
         let bytes = match self.fetch(&self.path(stream, revision)).await {
             Err(Error::Store(StoreError::NotFound { .. })) => {
                 return Err(Error::RevisionNotFound {
@@ -167,13 +191,20 @@ impl RevisionLog {
 
     /// Remembers a revision as valid.
     pub fn accept(&self, stream: &Stream, revision: Revision, bytes: &[u8]) -> Result<()> {
+        if let Some(cache) = &self.cache {
+            cache.put(stream, revision, bytes);
+        }
         self.witness.record(
             stream,
             Seen {
                 revision,
                 hash: sha256(bytes),
             },
-        )
+        )?;
+        if let Some(cache) = &self.cache {
+            cache.prune(stream, revision);
+        }
+        Ok(())
     }
 
     /// Creates a revision only if it does not exist.

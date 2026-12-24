@@ -8,12 +8,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use kamukkam_core::{FileWitness, IdentityKey, Label, StoreUrl, Vault, secrecy::ExposeSecret};
+use kamukkam_core::{
+    Error, FileWitness, IdentityKey, Label, StoreUrl, Vault, secrecy::ExposeSecret,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::project::Project;
+use crate::project::{FILE_NAME, Project};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,7 @@ pub struct Locations {
     pub config: PathBuf,
     identity_override: Option<PathBuf>,
     pub state: PathBuf,
+    cache: PathBuf,
 }
 
 pub fn non_empty(name: &str) -> Option<PathBuf> {
@@ -75,6 +78,7 @@ impl Locations {
             },
             identity_override: non_empty("KAMUKKAM_IDENTITY_FILE"),
             state: base("XDG_STATE_HOME", ".local/state")?.join("kamukkam"),
+            cache: base("XDG_CACHE_HOME", ".cache")?.join("kamukkam"),
         })
     }
 
@@ -98,11 +102,7 @@ impl Locations {
 
     /// The record of trusted revisions. Each store has its own.
     fn witness(&self, store: &StoreUrl) -> Result<FileWitness> {
-        let name: String = Sha256::digest(store.id())[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let directory = self.state.join("stores").join(name);
+        let directory = self.state.join("stores").join(directory_name(store));
         create_private_directory(&directory)?;
         // For people. Nothing reads it.
         let _ = fs::write(directory.join("url"), format!("{}\n", store.as_str()));
@@ -119,8 +119,16 @@ impl Locations {
     pub async fn vault(&self, store: &StoreUrl, key: IdentityKey) -> Result<Vault> {
         let (objects, prefix) = store.open().await?;
         let witness = Arc::new(self.witness(store)?);
-        Ok(Vault::new(objects, prefix, key, witness))
+        Ok(Vault::new(objects, prefix, key, witness)
+            .with_cache(self.cache.join(directory_name(store))))
     }
+}
+
+fn directory_name(store: &StoreUrl) -> String {
+    Sha256::digest(store.id())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// What every command except `init` needs.
@@ -133,16 +141,40 @@ pub struct Session {
 /// What chose the store.
 pub enum StoreSource {
     Environment,
-    Project(PathBuf),
+    Project(Box<Project>),
     Settings,
 }
 
+/// Opens the store. On a machine that does not trust it yet, uses the trust code
+/// from the project, if there is one.
 pub async fn session() -> Result<Session> {
+    let session = session_without_trust().await?;
+    if let StoreSource::Project(project) = &session.source
+        && let Some(code) = &project.trust
+        && matches!(session.vault.anchor(), Err(Error::NotTrusted))
+    {
+        match session.vault.trust(code).await {
+            Ok(_) => eprintln!(
+                "This machine now trusts {}, using the code in {FILE_NAME}",
+                session.store
+            ),
+            // The code is from before this identity was added.
+            Err(Error::NotARecipient { .. }) => bail!(
+                "this identity does not have access yet, or this {FILE_NAME} is from before it was added; once a teammate has run `kmk identity add` and pushed the file, pull it and try again"
+            ),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(session)
+}
+
+/// Opens the store without contacting it.
+pub async fn session_without_trust() -> Result<Session> {
     let locations = Locations::find()?;
     let config = locations.load()?;
     let missing = || {
         format!(
-            "this machine has no identity yet ({} does not exist); to join a team, run `kamukkam identity keygen --label <name>`, or to create a store, `kamukkam init`",
+            "this machine has no identity yet ({} does not exist); to join a team, run `kmk identity keygen --label <name>`, or to create a store, `kmk init`",
             locations.config.display()
         )
     };
@@ -150,7 +182,10 @@ pub async fn session() -> Result<Session> {
         let store = store.to_str().context("KAMUKKAM_STORE is not valid text")?;
         (store.parse()?, StoreSource::Environment)
     } else if let Some(project) = Project::find()? {
-        (project.store, StoreSource::Project(project.path))
+        (
+            project.store.clone(),
+            StoreSource::Project(Box::new(project)),
+        )
     } else {
         let store = config.as_ref().with_context(missing)?.store()?;
         (store, StoreSource::Settings)

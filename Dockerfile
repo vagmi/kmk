@@ -1,4 +1,4 @@
-# The kamukkam command, in a small Linux image.
+# kamukkam's command, kmk, in a small Linux image.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY . .
@@ -8,5 +8,5 @@ FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/kamukkam /usr/local/bin/kamukkam
-ENTRYPOINT ["kamukkam"]
+COPY --from=build /src/target/release/kmk /usr/local/bin/kmk
+ENTRYPOINT ["kmk"]

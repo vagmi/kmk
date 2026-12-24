@@ -1,4 +1,4 @@
-//! The `kamukkam` command.
+//! The `kmk` command.
 
 mod config;
 mod dotenv;
@@ -17,7 +17,7 @@ use kamukkam_core::{Anchor, BundleName, Error, KeyName, Label, Revision, Scope, 
 
 /// Encrypted secrets on object storage, shared by a team and its servers.
 #[derive(Parser)]
-#[command(name = "kamukkam", version)]
+#[command(name = "kmk", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -232,7 +232,7 @@ enum SecretCommand {
 #[derive(Args)]
 #[group(multiple = false)]
 struct Source {
-    /// Read the value from standard input, as in `pbpaste | kamukkam secret set KEY -`
+    /// Read the value from standard input, as in `pbpaste | kmk secret set KEY -`
     #[arg(value_name = "-", allow_hyphen_values = true)]
     dash: Option<String>,
     /// The same as -
@@ -315,23 +315,23 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
 fn hint(error: &Error) -> Option<&'static str> {
     Some(match error {
         Error::NotTrusted => {
-            "run `kamukkam identity trust <code>`, with the code that `kamukkam identity add` printed"
+            "get the latest kamukkam.toml, or run `kmk identity trust <code>` with the code that `kmk identity add` printed"
         }
         Error::AnchorMismatch => {
             "each store has its own codes; if this is the right one, someone may have replaced the store"
         }
         Error::AlreadyInitialised => {
-            "to join it, run `kamukkam identity keygen --label <name> --store <url>`"
+            "to join it, run `kmk identity keygen --label <name> --store <url>`"
         }
-        Error::NotInitialised => "run `kamukkam init` to create a store here",
+        Error::NotInitialised => "run `kmk init` to create a store here",
         Error::NotARecipient { .. } => {
-            "if this identity should have access, someone who has it must run `kamukkam identity add` or `kamukkam secret reencrypt`"
+            "if this identity should have access, someone who has it must run `kmk identity add` or `kmk secret reencrypt`"
         }
         Error::NewRecipients(_) => {
             "rerun in a terminal to review them, or pass --allow-new-recipients"
         }
         Error::Corrupt { .. } | Error::Untrusted { .. } | Error::Misplaced { .. } => {
-            "`kamukkam secret versions` and `kamukkam secret rollback` can restore an earlier revision of a bundle"
+            "`kmk secret versions` and `kmk secret rollback` can restore an earlier revision of a bundle"
         }
         _ => return None,
     })

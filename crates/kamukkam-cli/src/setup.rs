@@ -79,9 +79,16 @@ pub async fn init(
         let settings = config::settings(&store, &label, &path)?;
         config::write_config(&locations.config, &settings)?;
     }
-    let mut project_created = false;
-    if let Some(project) = &project {
-        project_created = project.write()?;
+    let mut project = project;
+    let mut project_changed = false;
+    if let Some(project) = &mut project {
+        let code = vault.anchor()?;
+        project_changed = if created {
+            project.replace_trust(&code)?;
+            true
+        } else {
+            project.record_trust(&code)?
+        };
         // Whoever creates a project does not need to be asked about it.
         environment::allow_project(&locations, project)?;
     }
@@ -97,9 +104,9 @@ pub async fn init(
     println!("Configuration: {}", locations.config.display());
     if let Some(project) = &project {
         println!("Project:       {}", project.path.display());
-        if project_created {
+        if project_changed {
             println!();
-            println!("It says where the secrets are, and is meant to be committed:");
+            println!("It says where the secrets are, and holds none itself. Commit it:");
             println!();
             for line in project.text.lines() {
                 println!("  {line}");
@@ -109,9 +116,9 @@ pub async fn init(
     if created {
         println!();
         println!("This key is the only way to read the store. Add a recovery key now:");
-        println!("  kamukkam identity keygen --label recovery --output ~/recovery.key");
+        println!("  kmk identity keygen --label recovery --output ~/recovery.key");
         println!(
-            "  kamukkam identity add --label recovery --pubkey-file ~/recovery.key.pub --scope '*'"
+            "  kmk identity add --label recovery --pubkey-file ~/recovery.key.pub --scope '*'"
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -123,7 +130,9 @@ pub async fn status() -> Result<ExitCode> {
     println!("Store:       {}", session.store);
     match &session.source {
         StoreSource::Environment => println!("             (from KAMUKKAM_STORE)"),
-        StoreSource::Project(path) => println!("             (from {})", path.display()),
+        StoreSource::Project(project) => {
+            println!("             (from {})", project.path.display());
+        }
         StoreSource::Settings => {}
     }
     println!("Fingerprint: {}", vault.public().fingerprint());
@@ -182,7 +191,7 @@ pub async fn status() -> Result<ExitCode> {
         Ok(ExitCode::SUCCESS)
     } else {
         if drifted {
-            println!("Run `kamukkam secret reencrypt --all` to correct access.");
+            println!("Run `kmk secret reencrypt --all` to correct access.");
         }
         Ok(ExitCode::FAILURE)
     }

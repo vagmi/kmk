@@ -15,9 +15,9 @@ use kamukkam_core::{
 
 use crate::{
     IdentityCommand,
-    config::{self, Locations},
+    config::{self, Locations, StoreSource},
     input, message,
-    project::Project,
+    project::{FILE_NAME, Project},
     secret::PARALLEL_READS,
 };
 
@@ -50,7 +50,7 @@ fn keygen_here(label: Label, store: Option<StoreUrl>) -> Result<ExitCode> {
     if locations.load()?.is_some() {
         // One identity can be a member of any number of stores.
         bail!(
-            "this machine already has an identity; to join another store, send the output of `kamukkam identity show --public` to someone who has access"
+            "this machine already has an identity; to join another store, send the output of `kmk identity show --public` to someone who has access"
         );
     }
     let store = match (store, Project::find()?) {
@@ -74,7 +74,11 @@ fn keygen_here(label: Label, store: Option<StoreUrl>) -> Result<ExitCode> {
     let settings = config::settings(&store, &label, &path)?;
     config::write_config(&locations.config, &settings)?;
     describe_new_key(&label, &key, &path, &public);
-    println!("Then run `kamukkam identity trust` here, with the code it prints.");
+    if Project::find()?.is_some() {
+        println!("Then get the updated {FILE_NAME} here, for example with `git pull`.");
+    } else {
+        println!("Then run `kmk identity trust` here, with the code it prints.");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -93,11 +97,11 @@ fn describe_new_key(label: &Label, key: &IdentityKey, path: &Path, public: &Path
     println!("Public identity: {}", public.display());
     println!();
     println!("Copy the public identity to a machine that already has access, and run there:");
-    println!("  kamukkam identity add --label {label} --pubkey-file <file> --scope <bundles>");
+    println!("  kmk identity add --label {label} --pubkey-file <file> --scope <bundles>");
 }
 
 async fn show(public: bool) -> Result<ExitCode> {
-    let session = config::session().await?;
+    let session = config::session_without_trust().await?;
     let identity = session.vault.public();
     if public {
         println!("{identity}");
@@ -114,7 +118,7 @@ async fn show(public: bool) -> Result<ExitCode> {
 }
 
 async fn trust(code: Anchor) -> Result<ExitCode> {
-    let session = config::session().await?;
+    let session = config::session_without_trust().await?;
     let registry = session.vault.trust(&code).await?;
     let (label, entry) = registry.find_active(session.vault.public())?;
     println!("This machine now trusts {}", session.store);
@@ -159,7 +163,8 @@ async fn add(
     scope: Scope,
     expected: Option<String>,
 ) -> Result<ExitCode> {
-    let vault = config::session().await?.vault;
+    let mut session = config::session().await?;
+    let vault = &session.vault;
     let identity = read_public(file)?;
     let fingerprint = identity.fingerprint();
     match expected {
@@ -183,7 +188,7 @@ async fn add(
     let registry = vault.add_identity(&label, &identity, &scope).await?;
     let entry = &registry.identities[&label];
     println!("{label} is registered, with scope {}", entry.scope);
-    let names = bundles_in(&vault, &entry.scope).await?;
+    let names = bundles_in(vault, &entry.scope).await?;
     if let Scope::Bundles(wanted) = &scope {
         for name in wanted.iter().filter(|name| !names.contains(name)) {
             println!("{name} does not exist yet; {label} will have access once it does");
@@ -192,10 +197,18 @@ async fn add(
     let complete = for_each_bundle(&names, async |name| vault.reencrypt_bundle(name).await).await;
 
     // Printed even if a bundle failed. The registration itself is complete.
+    let code = vault.anchor()?;
     println!();
-    println!("Trust code: {}", vault.anchor()?);
-    println!("On a new machine, run `kamukkam identity trust` with this code. Send it by a");
-    println!("route you trust. For a recovery key, store the code with the key.");
+    println!("Trust code: {code}");
+    if update_project(&mut session.source, &code) {
+        println!(
+            "It is now in {FILE_NAME}. Commit and push that file, and {label} can pull it and"
+        );
+        println!("start. Only a machine without the project needs `kmk identity trust <code>`.");
+    } else {
+        println!("On a new machine, run `kmk identity trust` with this code. Send it by a");
+        println!("route you trust. For a recovery key, store the code with the key.");
+    }
     if !complete {
         eprintln!("Some bundles were not re-encrypted. Run the same command again to finish.");
         return Ok(ExitCode::FAILURE);
@@ -204,7 +217,8 @@ async fn add(
 }
 
 async fn remove(label: Label, yes: bool) -> Result<ExitCode> {
-    let vault = config::session().await?.vault;
+    let mut session = config::session().await?;
+    let vault = &session.vault;
     if !yes {
         if !input::can_ask() {
             bail!("there is no terminal to confirm this; use --yes");
@@ -217,7 +231,7 @@ async fn remove(label: Label, yes: bool) -> Result<ExitCode> {
     let registry = vault.revoke_identity(&label).await?;
     let entry = &registry.identities[&label];
     println!("{label} is revoked");
-    let names = bundles_in(&vault, &entry.scope).await?;
+    let names = bundles_in(vault, &entry.scope).await?;
     let complete = for_each_bundle(&names, async |name| {
         vault.reencrypt_after_removal(name, entry).await
     })
@@ -227,9 +241,13 @@ async fn remove(label: Label, yes: bool) -> Result<ExitCode> {
     println!("Now remove its access to the bucket. Until then it can still read old revisions.");
     let mut known = Known::default();
     for name in &names {
-        known.add(&vault, name, &label).await;
+        known.add(vault, name, &label).await;
     }
     known.print();
+    // New machines will then refuse a store from before the removal.
+    if update_project(&mut session.source, &vault.anchor()?) {
+        println!("{FILE_NAME} has a new trust code. Commit and push it.");
+    }
     if !complete {
         eprintln!("Some bundles were not re-encrypted. Run the same command again to finish.");
         return Ok(ExitCode::FAILURE);
@@ -304,6 +322,22 @@ impl Known {
                 "Some old revisions could not be checked, so there may be more in: {}",
                 self.unchecked.join(", ")
             );
+        }
+    }
+}
+
+/// Puts the trust code in the project's file, if this store came from one.
+/// Returns whether the file now has it.
+fn update_project(source: &mut StoreSource, code: &Anchor) -> bool {
+    let StoreSource::Project(project) = source else {
+        return false;
+    };
+    match project.record_trust(code) {
+        Ok(_) => true,
+        // The change to the store is complete, so this is not a failure.
+        Err(error) => {
+            eprintln!("warning: {}", message::describe(&error));
+            false
         }
     }
 }

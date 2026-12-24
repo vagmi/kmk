@@ -1,3 +1,5 @@
+use object_store::client::{HttpError, HttpErrorKind};
+
 use crate::{BundleName, KeyName, Label, Revision, Stream};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -122,6 +124,34 @@ pub enum Error {
     Store(#[from] object_store::Error),
     #[error("local record of seen revisions: {0}")]
     Witness(#[from] std::io::Error),
+}
+
+impl Error {
+    /// Whether the store could not be reached, or was not working. False if it
+    /// answered and refused, or if what it returned was wrong.
+    pub fn is_unreachable(&self) -> bool {
+        let Self::Store(error) = self else {
+            return false;
+        };
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(error) = cause {
+            if let Some(error) = error.downcast_ref::<HttpError>() {
+                return matches!(
+                    error.kind(),
+                    HttpErrorKind::Connect
+                        | HttpErrorKind::Request
+                        | HttpErrorKind::Timeout
+                        | HttpErrorKind::Interrupted
+                );
+            }
+            // The type that holds the status is private.
+            if error.source().is_none() && error.to_string().contains("non-2xx status code: 5") {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
 }
 
 fn join(labels: &[Label]) -> String {

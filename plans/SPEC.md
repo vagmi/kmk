@@ -211,7 +211,7 @@ The registry is written in the same way, without steps 1 and 5.
 
 ### 4.8 Operations across several objects
 
-Object stores have no transactions across objects. `identity add` and `identity remove` write the registry first, then re-encrypt each affected bundle. Both can be rerun safely after an interruption. `kamukkam status` reports every readable bundle whose recipients do not match the registry, and `secret reencrypt` repairs them.
+Object stores have no transactions across objects. `identity add` and `identity remove` write the registry first, then re-encrypt each affected bundle. Both can be rerun safely after an interruption. `kmk status` reports every readable bundle whose recipients do not match the registry, and `secret reencrypt` repairs them.
 
 ## 5. Identities and delegated onboarding
 
@@ -222,7 +222,7 @@ An identity cannot grant a scope wider than its own. Every reader enforces this 
 ### 5.1 First developer
 
 ```bash
-kamukkam init --store gs://example-secrets/prod --label dev-laptop
+kmk init --store gs://example-secrets/prod --label dev-laptop
 ```
 
 1. Refuse to continue if a registry already exists at that location.
@@ -238,16 +238,16 @@ The private key is saved before the registry is created. If `init` is interrupte
 A recovery key is an ordinary identity with scope `*` whose private key is stored offline:
 
 ```bash
-kamukkam identity keygen --label recovery --output recovery.key
-kamukkam identity add --label recovery --pubkey-file recovery.key.pub --scope '*'
+kmk identity keygen --label recovery --output recovery.key
+kmk identity add --label recovery --pubkey-file recovery.key.pub --scope '*'
 ```
 
 Store the key together with the trust code that `identity add` prints, and the store URL. The code keeps working as the registry changes. To recover on a new machine, run `identity keygen` there, then use the recovery key to let it in:
 
 ```bash
 export KAMUKKAM_STORE=gs://example-secrets/prod KAMUKKAM_IDENTITY_FILE=recovery.key
-kamukkam identity trust <code>
-kamukkam identity add --label laptop2 --pubkey-file laptop2.pub --scope '*'
+kmk identity trust <code>
+kmk identity add --label laptop2 --pubkey-file laptop2.pub --scope '*'
 ```
 
 Unset both variables afterwards, and finish onboarding the new machine as usual.
@@ -259,7 +259,7 @@ Without a recovery key, losing every identity that can read a bundle means losin
 On the new machine:
 
 ```bash
-kamukkam identity keygen --label vm-prod-01 --store gs://example-secrets/prod
+kmk identity keygen --label vm-prod-01 --store gs://example-secrets/prod
 ```
 
 This saves the private key and configuration, writes the public identity to a file, and prints its fingerprint. It does not contact the store.
@@ -267,7 +267,7 @@ This saves the private key and configuration, writes the public identity to a fi
 On a machine that is already onboarded:
 
 ```bash
-kamukkam identity add --label vm-prod-01 --pubkey-file vm-prod-01.pub --scope myapp
+kmk identity add --label vm-prod-01 --pubkey-file vm-prod-01.pub --scope myapp
 ```
 
 This shows the fingerprint, which should be compared with the one on the new machine. Scripts must pass the expected value with `--fingerprint`. After confirmation it updates the registry and re-encrypts the bundles in scope. The new identity can read those bundles from the new revisions onwards, but not earlier ones.
@@ -275,10 +275,12 @@ This shows the fingerprint, which should be compared with the one on the new mac
 It then prints a trust code. Back on the new machine:
 
 ```bash
-kamukkam identity trust 7-3f2a9c...
+kmk identity trust 7-3f2a9c...
 ```
 
 The code names a registry revision and 128 bits of its hash. It is not secret, but it must arrive by a route an attacker cannot alter, such as the SSH session used to set up the machine. The machine refuses to use the store without it, and refuses a registry that does not match. The code still works if the registry has changed since.
+
+In a project, the code is in `kamukkam.toml` as well, and this step is not needed (section 7).
 
 Running `identity add` again for the same identity widens its scope. To reduce a scope, remove the identity and add a new one.
 
@@ -287,7 +289,7 @@ Bucket access is granted separately, through the cloud provider.
 ### 5.4 Removing an identity
 
 ```bash
-kamukkam identity remove --label vm-prod-01
+kmk identity remove --label vm-prod-01
 ```
 
 This marks the identity as revoked, then re-encrypts the registry and each bundle that included it. The command:
@@ -321,8 +323,8 @@ The object store decides who can write. Because revisions are never overwritten,
 
 | Command | Purpose |
 |---|---|
-| `kamukkam init --label <name> [--store <url>] [--endpoint <url>] [--region <region>] [--bundle <bundle>]` | Create a new store and its first identity. With `--bundle`, also create `kamukkam.toml` and show it. Without `--store`, use the `kamukkam.toml` that is there |
-| `kamukkam status` | Check the store, local identity, cache and recipient drift |
+| `kmk init --label <name> [--store <url>] [--endpoint <url>] [--region <region>] [--bundle <bundle>]` | Create a new store and its first identity. With `--bundle`, also create `kamukkam.toml` and show it. Without `--store`, use the `kamukkam.toml` that is there |
+| `kmk status` | Check the store, local identity, cache and recipient drift |
 
 ### Identities
 
@@ -353,7 +355,7 @@ The object store decides who can write. Because revisions are never overwritten,
 - `set` does not accept a value as an argument, because arguments leak into shell history and process listings.
 - `get` adds a newline only when printing to a terminal.
 - `status` exits with an error if any bundle in scope is unreadable or has the wrong recipients.
-- `-` reads the value from standard input, as in `pbpaste | kamukkam secret set KEY -`. `--stdin` does the same.
+- `-` reads the value from standard input, as in `pbpaste | kmk secret set KEY -`. `--stdin` does the same.
 - `-` and `--file` preserve bytes exactly, including any trailing newline.
 - `set` creates the bundle if needed, provided the caller's scope includes it.
 - `delete` does not erase the value from earlier revisions.
@@ -367,6 +369,7 @@ A `kamukkam.toml` in a project names its store and bundle. It holds no secrets a
 ```toml
 store = "gs://example-secrets/dev"
 bundle = "myapp"
+trust = "7-3f2a9c5e08955075d9aeba7debd69269"
 ```
 
 | Command | Purpose |
@@ -377,9 +380,13 @@ bundle = "myapp"
 | `env allow`, `env deny` | Decide whether the hook may load this project |
 | `env reload` | Have the hook fetch the secrets again |
 
+- `trust` is a trust code (section 5.3). A machine that does not trust the store yet uses it instead of asking for one. A machine that already trusts the store ignores it.
+- `init`, `identity add` and `identity remove` update `trust` when they are run in the project, and leave the rest of the file as it is. They never replace a code with an older one.
+- This makes the repository the route by which the code arrives. To deceive a new teammate, an attacker has to change both the repository and the bucket.
+- If the store cannot be reached, `env exec`, `env export` and the hook use the cache (section 8.6) and print a warning. They wait at most 5 seconds first. No other command does this.
 - Secrets replace variables that are already set.
 - Keys that are not valid variable names, start with `KAMUKKAM_`, or hold a NUL byte are skipped with a warning.
-- The hook loads a project only after `env allow`, which covers the file's path and exact contents. Otherwise a cloned repository could load a bundle that its own scripts then read. `init --bundle` allows the project it creates.
+- The hook loads a project only after `env allow`, which covers the file's path, its store and its bundle. It does not cover `trust`, which changes whenever someone joins. Otherwise a cloned repository could load a bundle that its own scripts then read. `init --bundle` allows the project it creates.
 - The hook contacts the store only when the project, its file, its approval or the reload marker changes, not at every prompt.
 - `env exec` and `env export` are explicit, so they need no approval. The store must still be one this machine trusts.
 
@@ -403,15 +410,15 @@ bundle = "myapp"
 
 ### 8.2 Registration
 
-`kamukkam podman sync` registers each key in the host's scope with its own lookup command. It is equivalent to:
+`kmk podman sync` registers each key in the host's scope with its own lookup command. It is equivalent to:
 
 ```bash
 printf 'managed-by-kamukkam' | podman secret create \
   --driver shell \
-  --driver-opts list='/usr/local/bin/kamukkam podman list' \
-  --driver-opts lookup='/usr/local/bin/kamukkam podman lookup myapp/db_password' \
-  --driver-opts store='/usr/local/bin/kamukkam podman store' \
-  --driver-opts delete='/usr/local/bin/kamukkam podman delete' \
+  --driver-opts list='/usr/local/bin/kmk podman list' \
+  --driver-opts lookup='/usr/local/bin/kmk podman lookup myapp/db_password' \
+  --driver-opts store='/usr/local/bin/kmk podman store' \
+  --driver-opts delete='/usr/local/bin/kmk podman delete' \
   --label io.kamukkam.managed=true \
   myapp.db_password -
 ```
@@ -470,7 +477,7 @@ Description=Synchronise kamukkam secrets
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/kamukkam podman sync
+ExecStart=/usr/local/bin/kmk podman sync
 ```
 
 ```ini
@@ -505,7 +512,7 @@ This is how Podman secrets work, and v1 accepts it. kamukkam's responsibility en
 
 ### 8.6 Cache
 
-The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, but never plaintext. It can be deleted safely. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
+The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, but never plaintext. It can be deleted safely. A cached file is only used if its hash matches the one recorded for that revision. The cache also saves requests, because revisions never change. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
 
 The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/stores/<id>/seen.json`, with one directory for each store. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
 
@@ -573,7 +580,7 @@ The repository is a Cargo workspace:
 | Crate | Contents |
 |---|---|
 | `kamukkam-core` | Library: encryption, signatures, payloads, revisions, conflict handling and validation. It has no user interface and does not read configuration |
-| `kamukkam-cli` | The `kamukkam` command |
+| `kamukkam-cli` | The `kmk` command |
 
 Further command line tools can be added as crates that use the core library.
 

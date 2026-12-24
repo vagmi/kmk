@@ -15,7 +15,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -42,7 +45,10 @@ impl Machine {
         let (store, directory) = match std::env::var("KAMUKKAM_TEST_STORE") {
             Ok(base) => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                let id = format!("{}-{}", std::process::id(), now.as_nanos());
+                // Clocks can be too coarse to tell two tests apart.
+                static COUNT: AtomicU32 = AtomicU32::new(0);
+                let count = COUNT.fetch_add(1, Ordering::Relaxed);
+                let id = format!("{}-{}-{count}", std::process::id(), now.as_secs());
                 (below(&base, &id), None)
             }
             Err(_) => {
@@ -76,6 +82,28 @@ impl Machine {
             &self.store,
         ]);
         machine
+    }
+
+    fn shown_code(&self) -> String {
+        let shown = text(&self.ok(&["identity", "show"]));
+        let line = shown.lines().find(|l| l.starts_with("Trust code:"));
+        line.unwrap().split_whitespace().last().unwrap().to_owned()
+    }
+
+    /// Another person's machine, with its own copy of the project.
+    fn clone_project(&self) -> Self {
+        let machine = Self {
+            home: tempfile::tempdir().unwrap(),
+            store: self.store.clone(),
+            directory: self.directory.clone(),
+            reader: false,
+        };
+        machine.pull(self);
+        machine
+    }
+
+    fn pull(&self, from: &Machine) {
+        fs::copy(from.file("kamukkam.toml"), self.file("kamukkam.toml")).unwrap();
     }
 
     fn public_file(&self) -> String {
@@ -115,7 +143,7 @@ impl Machine {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kamukkam"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kmk"));
         // Somewhere without a kamukkam.toml above it.
         command
             .args(args)
@@ -132,7 +160,8 @@ impl Machine {
         }
         command
             .env("XDG_CONFIG_HOME", self.home.path().join("config"))
-            .env("XDG_STATE_HOME", self.home.path().join("state"));
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_CACHE_HOME", self.home.path().join("cache"));
         if self.reader
             && let Ok(path) = std::env::var("KAMUKKAM_TEST_READER_CREDENTIALS")
         {
@@ -375,7 +404,7 @@ fn init_can_be_repeated_but_never_takes_over() {
 
     // As if interrupted after creating the store, but before saving settings.
     fs::remove_file(m.file("config/kamukkam/config.toml")).unwrap();
-    assert!(m.fails(&["status"]).contains("kamukkam init"));
+    assert!(m.fails(&["status"]).contains("kmk init"));
     m.ok(&init);
     assert_eq!(
         fs::read(m.file("config/kamukkam/identity.key")).unwrap(),
@@ -800,7 +829,11 @@ fn a_project_file_supplies_the_store_and_bundle() {
     let endpoint = url
         .endpoint()
         .map_or(String::new(), |e| format!("endpoint = \"{e}\"\n"));
-    let expected = format!("store = \"{}\"\n{endpoint}bundle = \"myapp\"\n", url.url());
+    let code = m.shown_code();
+    let expected = format!(
+        "store = \"{}\"\n{endpoint}bundle = \"myapp\"\ntrust = \"{code}\"\n",
+        url.url()
+    );
     assert_eq!(written, expected);
     m.set("API_KEY", b"1");
     assert_eq!(m.ok(&["secret", "get", "API_KEY"]), b"1");
@@ -956,7 +989,7 @@ fn shells() -> Vec<&'static str> {
 
 impl Machine {
     fn shell(&self, shell: &str, script: &str) -> Output {
-        let program = env!("CARGO_BIN_EXE_kamukkam");
+        let program = env!("CARGO_BIN_EXE_kmk");
         let mut command = Command::new(shell);
         // The same environment as for the command itself.
         for (name, value) in self.command(&[]).get_envs() {
@@ -1195,10 +1228,21 @@ fn init_shows_the_file_it_creates_or_uses_the_one_there() {
     let hand = written.replace(store, &format!("store = \"{}\"", url.url()));
     fs::write(other.file("kamukkam.toml"), format!("# ours\n{hand}")).unwrap();
     let shown = text(&other.ok(&["init", "--label", "dev"]));
+    // It gets the code for this store, in place of the one it was copied with.
+    let code = other.shown_code();
     assert!(
-        shown.contains("Created a store") && !shown.contains("bundle ="),
+        shown.contains("Created a store") && shown.contains("  # ours"),
         "{shown}"
     );
+    let saved = fs::read_to_string(other.file("kamukkam.toml")).unwrap();
+    assert!(
+        saved.starts_with(
+            "# ours
+"
+        ) && saved.contains(&code),
+        "{saved}"
+    );
+    assert_eq!(saved.matches("trust").count(), 1);
     other.set("KEY", b"1");
     assert_eq!(other.ok(&["env", "exec", "printenv", "KEY"]), b"1\n");
     // The machine's own settings are complete too, away from the project.
@@ -1209,4 +1253,160 @@ fn init_shows_the_file_it_creates_or_uses_the_one_there() {
         .unwrap();
     assert_eq!(away.stdout, b"1");
     m.fails(&["init", "--label", "dev", "--endpoint", "http://localhost:1"]);
+}
+
+#[test]
+fn a_teammate_only_needs_the_project_and_approval() {
+    let dev = project();
+    dev.set("KEY", b"1");
+    let file = fs::read_to_string(dev.file("kamukkam.toml")).unwrap();
+    fs::write(dev.file("kamukkam.toml"), format!("# keep me\n{file}")).unwrap();
+    let mate = dev.clone_project();
+    let keygen = text(&mate.ok(&["identity", "keygen", "--label", "mate"]));
+    assert!(keygen.contains("git pull"), "{keygen}");
+    // Showing the identity works before there is any access.
+    mate.ok(&["identity", "show"]);
+    assert!(
+        mate.fails(&["secret", "get", "KEY"])
+            .contains("does not have access yet")
+    );
+
+    let added = dev.add("mate", &mate.public_file(), "myapp");
+    assert!(
+        text(&added.stdout).contains("now in kamukkam.toml"),
+        "{added:?}"
+    );
+    let updated = fs::read_to_string(dev.file("kamukkam.toml")).unwrap();
+    assert!(updated.starts_with("# keep me\nstore ="), "{updated}");
+    assert!(updated.contains(&trust_code(&added)), "{updated}");
+    // Still the old file, until it is pulled.
+    assert!(mate.fails(&["secret", "get", "KEY"]).contains("pull it"));
+    mate.pull(&dev);
+    let first = mate.run(&["secret", "get", "KEY"]);
+    assert_eq!(first.stdout, b"1");
+    assert!(text(&first.stderr).contains("now trusts"));
+    assert!(mate.run(&["secret", "get", "KEY"]).stderr.is_empty());
+
+    // A wrong code is refused, and an older one does not replace a newer one.
+    let stranger = dev.clone_project();
+    let code = trust_code(&added);
+    let wrong = format!("{}{}", &code[..2], "0".repeat(32));
+    fs::write(
+        stranger.file("kamukkam.toml"),
+        updated.replace(&code, &wrong),
+    )
+    .unwrap();
+    stranger.ok(&["identity", "keygen", "--label", "stranger"]);
+    assert!(
+        stranger
+            .fails(&["secret", "get", "KEY"])
+            .contains("does not match")
+    );
+    fs::write(mate.file("kamukkam.toml"), &updated).unwrap();
+    dev.ok(&["identity", "remove", "--label", "mate", "--yes"]);
+    assert!(
+        !fs::read_to_string(dev.file("kamukkam.toml"))
+            .unwrap()
+            .contains(&code)
+    );
+}
+
+#[test]
+fn the_project_and_a_recovery_key_are_enough() {
+    let dev = project();
+    dev.set("KEY", b"1");
+    let safe = tempfile::tempdir().unwrap();
+    let key = safe.path().join("recovery.key");
+    let key = key.to_str().unwrap();
+    dev.ok(&["identity", "keygen", "--label", "recovery", "--output", key]);
+    assert!(
+        dev.add("recovery", &format!("{key}.pub"), "*")
+            .status
+            .success()
+    );
+
+    let new = dev.clone_project();
+    drop(dev);
+    new.ok(&["identity", "keygen", "--label", "dev-2"]);
+    let file = new.public_file();
+    let public: PublicIdentity = fs::read_to_string(&file).unwrap().parse().unwrap();
+    let fingerprint = public.fingerprint().to_string();
+    for args in [
+        &[
+            "identity",
+            "add",
+            "--label",
+            "dev-2",
+            "--pubkey-file",
+            &file,
+            "--scope",
+            "*",
+            "--fingerprint",
+            &fingerprint,
+        ][..],
+        &["identity", "remove", "--label", "dev", "--yes"],
+    ] {
+        let output = new
+            .command(args)
+            .env("KAMUKKAM_IDENTITY_FILE", key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+    assert_eq!(new.ok(&["secret", "get", "KEY"]), b"1");
+    new.ok(&["status"]);
+}
+
+#[test]
+fn the_hook_does_not_ask_again_when_someone_joins() {
+    let dev = project();
+    dev.set("SECRET", b"1");
+    let mate = dev.clone_project();
+    mate.ok(&["identity", "keygen", "--label", "mate"]);
+    assert!(
+        dev.add("mate", &mate.public_file(), "myapp")
+            .status
+            .success()
+    );
+    let output = dev.shell(
+        "bash",
+        "eval \"$(@BIN env hook bash)\"; _kamukkam_hook; echo \"[$SECRET]\"",
+    );
+    assert_eq!(text(&output.stdout), "[1]\n", "{output:?}");
+}
+
+/// Needs a store that is reached over the network, so it only runs with
+/// `KAMUKKAM_TEST_STORE`. The core library tests cover the rest.
+#[test]
+fn exec_uses_the_saved_copy_when_offline() {
+    let m = project();
+    if m.store.starts_with("file:") {
+        eprintln!("skipped: not a network store");
+        return;
+    }
+    m.set("KEY", b"1");
+    let offline = |args: &[&str]| {
+        let mut command = m.command(args);
+        for name in ["HTTPS_PROXY", "HTTP_PROXY"] {
+            command.env(name, "http://127.0.0.1:9");
+        }
+        command.env("NO_PROXY", "").output().unwrap()
+    };
+    let output = offline(&["env", "exec", "printenv", "KEY"]);
+    assert_eq!(output.stdout, b"1\n", "{output:?}");
+    assert!(text(&output.stderr).contains("saved copy of myapp, revision 1"));
+    // Everything else says that it could not reach the store.
+    assert!(
+        !offline(&["secret", "set", "KEY", "--file", "/dev/null"])
+            .status
+            .success()
+    );
+    assert!(!offline(&["secret", "get", "KEY"]).status.success());
+    // Without a copy there is nothing to fall back on.
+    fs::remove_dir_all(m.file("cache")).unwrap();
+    assert!(
+        !offline(&["env", "exec", "printenv", "KEY"])
+            .status
+            .success()
+    );
 }

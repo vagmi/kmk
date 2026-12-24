@@ -12,12 +12,14 @@ use std::{
 
 use async_trait::async_trait;
 use common::*;
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use kamukkam_core::*;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
-    memory::InMemory, path::Path,
+    client::{HttpError, HttpErrorKind},
+    memory::InMemory,
+    path::Path,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +32,8 @@ enum Fault {
     ConflictsWithItself,
     /// Fails without saving.
     RefusesWrites,
+    /// Cannot be reached at all, once `remaining` is above zero.
+    Offline,
 }
 
 struct Faulty {
@@ -53,10 +57,22 @@ impl fmt::Display for Faulty {
     }
 }
 
+impl Faulty {
+    fn check_reachable(&self) -> StoreResult<()> {
+        if self.fault == Fault::Offline && self.remaining.load(Ordering::SeqCst) > 0 {
+            return Err(network_error());
+        }
+        Ok(())
+    }
+}
+
 fn network_error() -> object_store::Error {
     object_store::Error::Generic {
         store: "faulty",
-        source: "connection reset".into(),
+        source: Box::new(HttpError::new(
+            HttpErrorKind::Connect,
+            std::io::Error::other("connection reset"),
+        )),
     }
 }
 
@@ -92,7 +108,7 @@ impl ObjectStore for Faulty {
                     source: "conflict".into(),
                 })
             }
-            Fault::RefusesWrites => Err(network_error()),
+            Fault::RefusesWrites | Fault::Offline => Err(network_error()),
         }
     }
     async fn put_multipart_opts(
@@ -103,6 +119,7 @@ impl ObjectStore for Faulty {
         self.inner.put_multipart_opts(location, opts).await
     }
     async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        self.check_reachable()?;
         let result = self.inner.get_opts(location, options).await;
         let work = self.after_read.lock().unwrap().take();
         if let Some(work) = work {
@@ -117,7 +134,10 @@ impl ObjectStore for Faulty {
         self.inner.delete_stream(locations)
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.inner.list(prefix)
+        match self.check_reachable() {
+            Ok(()) => self.inner.list(prefix),
+            Err(error) => futures::stream::once(async { Err(error) }).boxed(),
+        }
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
@@ -234,4 +254,47 @@ async fn a_removal_between_two_reads_is_respected() {
             .unwrap();
         assert!(written.recipients.iter().all(|r| r.label != label("vm")));
     }
+}
+
+#[tokio::test]
+async fn the_saved_copy_works_without_the_store() {
+    let (store, _) = faulty(Fault::Offline, 0).await;
+    let dynamic: Arc<dyn ObjectStore> = store.clone();
+    let folder = tempfile::tempdir().unwrap();
+    let key = IdentityKey::generate();
+    let vault = open(&dynamic, &key).await.with_cache(folder.path());
+    vault.init(label("dev")).await.unwrap();
+    let name = bundle("myapp");
+    assert!(vault.cached_bundle(&name).unwrap().is_none());
+    for value in ["one", "two", "three"] {
+        set(&vault, "myapp", "password", value).await.unwrap();
+    }
+
+    store.remaining.store(1, Ordering::SeqCst);
+    let error = vault.bundle(&name).await.unwrap_err();
+    assert!(error.is_unreachable(), "{error}");
+    let saved = vault.cached_bundle(&name).unwrap().unwrap();
+    assert_eq!(
+        (saved.revision, &saved.secrets[&common::key("password")]),
+        (revision(3), &value("three"))
+    );
+    // Only the newest is kept, and it is encrypted.
+    let files: Vec<_> = std::fs::read_dir(folder.path().join("bundles/myapp"))
+        .unwrap()
+        .collect();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_ref().unwrap().path();
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(!bytes.windows(5).any(|window| window == b"three"));
+
+    // A damaged or missing copy is never used, and is replaced when online.
+    std::fs::write(&file, "junk").unwrap();
+    assert!(vault.cached_bundle(&name).unwrap().is_none());
+    store.remaining.store(0, Ordering::SeqCst);
+    assert_eq!(get(&vault, "myapp", "password").await.unwrap(), "three");
+    assert!(vault.cached_bundle(&name).unwrap().is_some());
+    // Answers that are not about reaching the store do not count.
+    assert!(!Error::NotTrusted.is_unreachable());
+    let missing = vault.bundle_at(&name, revision(9)).await.unwrap_err();
+    assert!(!missing.is_unreachable());
 }

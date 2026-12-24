@@ -10,11 +10,12 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitCode},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use kamukkam_core::{BundleName, Error, SecretValue};
+use kamukkam_core::{Bundle, BundleName, Error, SecretValue, Vault};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -54,12 +55,34 @@ pub async fn run(command: EnvCommand) -> Result<ExitCode> {
     }
 }
 
+/// How long to wait for the store when there is a saved copy to use instead.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Reads the newest revision, or the saved one if the store cannot be reached.
+async fn read(vault: &Vault, name: &BundleName) -> Result<Bundle> {
+    let missing = || Error::BundleNotFound(name.clone());
+    let live = vault.bundle(name);
+    // Problems with the copy do not matter unless it is needed.
+    let Some(saved) = vault.cached_bundle(name).ok().flatten() else {
+        return Ok(live.await?.ok_or_else(missing)?);
+    };
+    let reason = match tokio::time::timeout(PATIENCE, live).await {
+        Err(_) => "object store: no answer".to_owned(),
+        Ok(Err(error)) if error.is_unreachable() => message::describe(&error.into()),
+        Ok(result) => return Ok(result?.ok_or_else(missing)?),
+    };
+    eprintln!("warning: {reason}");
+    eprintln!(
+        "warning: using the saved copy of {name}, revision {} from {}",
+        saved.revision,
+        saved.updated_at.format("%Y-%m-%d %H:%M UTC")
+    );
+    Ok(saved)
+}
+
 async fn load(bundle: &BundleName) -> Result<Variables> {
     let vault = config::session().await?.vault;
-    let bundle = vault
-        .bundle(bundle)
-        .await?
-        .ok_or_else(|| Error::BundleNotFound(bundle.clone()))?;
+    let bundle = read(&vault, bundle).await?;
     let mut variables = Variables::new();
     for (key, value) in bundle.secrets {
         let name = key.as_str();
@@ -235,31 +258,31 @@ async fn update(shell: Shell) -> Result<ExitCode> {
     let mut next = State::default();
     let mut variables = Variables::new();
     if let Some(problem) = problem {
-        eprintln!("kamukkam: {problem}");
+        eprintln!("kmk: {problem}");
     } else if let Some(project) = &project {
         if !allowed {
             eprintln!(
-                "kamukkam: {} is not allowed yet. It uses {} from {}.",
+                "kmk: {} is not allowed yet. It uses {} from {}.",
                 project.path.display(),
                 project.bundle,
                 project.store
             );
-            eprintln!("kamukkam: run `kamukkam env allow` to load it here.");
+            eprintln!("kmk: run `kmk env allow` to load it here.");
         } else {
             match load(&project.bundle).await {
                 Ok(loaded) => {
                     let names: Vec<&str> = loaded.keys().map(String::as_str).collect();
-                    eprintln!("kamukkam: loaded {}: {}", project.bundle, names.join(" "));
+                    eprintln!("kmk: loaded {}: {}", project.bundle, names.join(" "));
                     variables = loaded;
                 }
                 Err(error) => {
-                    eprintln!("kamukkam: {}", message::describe(&error));
-                    eprintln!("kamukkam: run `kamukkam env reload` to try again.");
+                    eprintln!("kmk: {}", message::describe(&error));
+                    eprintln!("kmk: run `kmk env reload` to try again.");
                 }
             }
         }
     } else if state.as_ref().is_some_and(|s| !s.previous.is_empty()) {
-        eprintln!("kamukkam: unloaded");
+        eprintln!("kmk: unloaded");
     }
 
     if let Some(state) = &state {
@@ -302,9 +325,14 @@ fn hash(parts: &[&[u8]]) -> String {
         .collect()
 }
 
-/// Exists if the hook may load this file. Covers its path and all of its text.
+/// Exists if the hook may load this project. Covers where the file is, and what it
+/// loads. The trust code is left out, because it changes whenever someone joins.
 fn approval(locations: &Locations, project: &Project) -> PathBuf {
-    let name = hash(&[project.path.as_os_str().as_bytes(), project.text.as_bytes()]);
+    let name = hash(&[
+        project.path.as_os_str().as_bytes(),
+        project.store.as_str().as_bytes(),
+        project.bundle.as_str().as_bytes(),
+    ]);
     locations.state.join("allowed").join(name)
 }
 
