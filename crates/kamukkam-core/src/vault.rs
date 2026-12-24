@@ -7,14 +7,13 @@ use std::{
 use bytes::Bytes;
 use chrono::Utc;
 use object_store::{ObjectStore, path::Path};
-use zeroize::Zeroizing;
 
 use crate::{
-    Bundle, BundleName, Error, FORMAT, Fingerprint, IdentityEntry, IdentityKey, IdentityStatus,
-    Label, PublicKey, RecipientRef, Registry, Result, Revision, RevisionInfo, Scope, Secrets,
-    Stream, Witness, crypto,
+    Anchor, Bundle, BundleName, Error, FORMAT, Fingerprint, IdentityEntry, IdentityKey,
+    IdentityStatus, Label, PublicIdentity, RecipientRef, Registry, Result, Revision, RevisionInfo,
+    Scope, Secrets, Seen, Stream, Witness, crypto,
     log::{Created, RevisionLog},
-    model::{self, Kind, Payload},
+    model::{self, Kind, Payload, Signed, StoreId},
 };
 
 /// How often, and how patiently, to retry after losing a race with another writer.
@@ -58,7 +57,7 @@ pub enum NewRecipients {
 }
 
 impl NewRecipients {
-    fn allows(&self, key: &PublicKey) -> bool {
+    fn allows(&self, key: &PublicIdentity) -> bool {
         match self {
             Self::Refuse => false,
             Self::Approve(approved) => approved.contains(&key.fingerprint()),
@@ -77,13 +76,24 @@ pub struct WriteOutcome {
     pub pending_recipients: Vec<Label>,
 }
 
-type Recipients = BTreeMap<Label, PublicKey>;
+type Recipients = BTreeMap<Label, PublicIdentity>;
+
+/// A bundle revision about to be written.
+struct Draft<'a> {
+    name: &'a BundleName,
+    secrets: Secrets,
+    restored_from: Option<Revision>,
+    /// The revision this one replaces.
+    newest: Option<Revision>,
+    /// Who can already read the bundle. Anyone else needs approval.
+    readers: Option<&'a BTreeSet<RecipientRef>>,
+}
 
 /// A store of secrets, opened with one identity.
 pub struct Vault {
     log: RevisionLog,
     key: IdentityKey,
-    public: PublicKey,
+    public: PublicIdentity,
     retry: RetryPolicy,
 }
 
@@ -117,21 +127,24 @@ impl Vault {
         let registry = Registry {
             format: FORMAT,
             kind: Kind::Registry,
+            store: StoreId::random()?,
             revision: Revision::FIRST,
             updated_at: now,
             updated_by: label.clone(),
             identities: BTreeMap::from([(
                 label.clone(),
                 IdentityEntry {
-                    public_key: self.public.clone(),
+                    public_key: self.public.encryption.clone(),
+                    signing_key: self.public.signing,
                     scope: Scope::All,
                     status: IdentityStatus::Active,
                     added_by: label,
                     added_at: now,
+                    signed_until: BTreeMap::new(),
                 },
             )]),
         };
-        let ciphertext = seal(&registry, [&self.public])?;
+        let ciphertext = seal(&registry, &self.key, [&self.public])?;
         match self
             .log
             .create(&stream, Revision::FIRST, &ciphertext)
@@ -147,22 +160,120 @@ impl Vault {
         Ok(registry)
     }
 
+    /// Starts trusting a store, on a machine that has not used it before.
+    ///
+    /// The identity must already be in the registry revision the anchor names.
+    pub async fn trust(&self, anchor: &Anchor) -> Result<Registry> {
+        let stream = Stream::Registry;
+        if let Some(seen) = self.log.seen(&stream)? {
+            if !anchor.matches(&seen) {
+                return Err(Error::AlreadyTrusted);
+            }
+            return self.registry().await;
+        }
+        let bytes = self.log.read(&stream, anchor.revision()).await?;
+        let found = Seen {
+            revision: anchor.revision(),
+            hash: crypto::sha256(&bytes),
+        };
+        if !anchor.matches(&found) {
+            return Err(Error::AnchorMismatch);
+        }
+        self.open::<Registry>(&stream, found.revision, &bytes)?;
+        self.log.accept(&stream, found.revision, &bytes)?;
+        self.registry().await
+    }
+
+    /// The registry revision this machine currently trusts, for passing to a new
+    /// machine whose identity is already in it.
+    pub fn anchor(&self) -> Result<Anchor> {
+        self.log
+            .seen(&Stream::Registry)?
+            .map(|seen| Anchor::new(&seen))
+            .ok_or(Error::NotTrusted)
+    }
+
+    /// The current registry.
+    ///
+    /// Starts from the last revision this machine accepted, and checks that each
+    /// one since was signed by someone the previous one allowed to make it.
     pub async fn registry(&self) -> Result<Registry> {
-        self.read_latest(&Stream::Registry)
+        let stream = Stream::Registry;
+        let Some(seen) = self.log.seen(&stream)? else {
+            return Err(match self.log.latest(&stream).await? {
+                Some(_) => Error::NotTrusted,
+                None => Error::NotInitialised,
+            });
+        };
+        let latest = self
+            .log
+            .latest(&stream)
             .await?
-            .ok_or(Error::NotInitialised)
+            .ok_or(Error::NotInitialised)?;
+
+        let bytes = self.log.read(&stream, seen.revision).await?;
+        if crypto::sha256(&bytes) != seen.hash {
+            return Err(Error::ContentChanged {
+                stream,
+                revision: seen.revision,
+            });
+        }
+        let mut registry: Registry = self.open(&stream, seen.revision, &bytes)?.payload;
+
+        while registry.revision < latest {
+            let revision = next(&stream, registry.revision)?;
+            let bytes = self.log.read(&stream, revision).await?;
+            let signed: Signed<Registry> = self.open(&stream, revision, &bytes)?;
+            let untrusted = |reason: String| Error::Untrusted {
+                stream: stream.clone(),
+                revision,
+                reason,
+            };
+            signed.payload.check_follows(&registry).map_err(untrusted)?;
+            let signer = &signed.payload.updated_by;
+            if !registry
+                .identities
+                .get(signer)
+                .is_some_and(|entry| signed.is_signed_by(&entry.signing_key))
+            {
+                return Err(untrusted(format!("it was not signed by {signer}")));
+            }
+            self.log.accept(&stream, revision, &bytes)?;
+            registry = signed.payload;
+        }
+        Ok(registry)
     }
 
     /// The current revision of a bundle, or `None` if it does not exist.
     pub async fn bundle(&self, name: &BundleName) -> Result<Option<Bundle>> {
-        self.read_latest(&Stream::Bundle(name.clone())).await
+        Ok(self.bundle_and_registry(name).await?.0)
     }
 
     /// A specific revision of a bundle, which may be an old one.
     pub async fn bundle_at(&self, name: &BundleName, revision: Revision) -> Result<Bundle> {
         let stream = Stream::Bundle(name.clone());
         let bytes = self.log.read(&stream, revision).await?;
-        self.open(&stream, revision, &bytes)
+        let signed = self.open(&stream, revision, &bytes)?;
+        Bundle::check_signer(&signed, &self.registry().await?)?;
+        Ok(signed.payload)
+    }
+
+    /// Reads the bundle first, then a registry that is at least as new.
+    ///
+    /// In the other order, a bundle just re-encrypted without a removed identity
+    /// could be combined with an older registry that still includes it, and a
+    /// bundle signed by a new identity would look like a forgery.
+    async fn bundle_and_registry(&self, name: &BundleName) -> Result<(Option<Bundle>, Registry)> {
+        let stream = Stream::Bundle(name.clone());
+        let Some(revision) = self.log.latest(&stream).await? else {
+            return Ok((None, self.registry().await?));
+        };
+        let bytes = self.log.read(&stream, revision).await?;
+        let signed = self.open(&stream, revision, &bytes)?;
+        let registry = self.registry().await?;
+        Bundle::check_signer(&signed, &registry)?;
+        self.log.accept(&stream, revision, &bytes)?;
+        Ok((Some(signed.payload), registry))
     }
 
     /// The names of all bundles, including those this identity cannot read.
@@ -188,80 +299,147 @@ impl Vault {
     where
         F: FnMut(&mut Secrets) -> Result<()>,
     {
-        let stream = Stream::Bundle(name.clone());
         for attempt in 0..self.retry.attempts {
-            // The bundle must be read before the registry. In the other order, a
-            // bundle just re-encrypted without a removed identity could be
-            // combined with an older registry that still includes it.
-            let current = self.bundle(name).await?;
-            let registry = self.registry().await?;
-            let (author, entry) = registry.find_active(&self.public)?;
-            if !entry.scope.includes(name) {
-                return Err(Error::OutOfScope(name.clone()));
-            }
-
+            let (current, registry) = self.bundle_and_registry(name).await?;
             let mut secrets = current
                 .as_ref()
                 .map(|bundle| bundle.secrets.clone())
                 .unwrap_or_default();
             change(&mut secrets)?;
-
-            let recipients = registry.recipients_of(name);
-            let revision = match &current {
-                None => Revision::FIRST,
-                Some(bundle) => {
-                    let refused: Vec<Label> = recipients
-                        .iter()
-                        .filter(|(_, key)| {
-                            let fingerprint = key.fingerprint();
-                            !bundle
-                                .recipients
-                                .iter()
-                                .any(|r| r.fingerprint == fingerprint)
-                                && !new_recipients.allows(key)
-                        })
-                        .map(|(label, _)| label.clone())
-                        .collect();
-                    if !refused.is_empty() {
-                        return Err(Error::NewRecipients(refused));
-                    }
-                    if bundle.secrets == secrets && bundle.recipients == refs(&recipients) {
-                        return Ok(WriteOutcome {
-                            revision: bundle.revision,
-                            changed: false,
-                            pending_recipients: Vec::new(),
-                        });
-                    }
-                    next(&stream, bundle.revision)?
-                }
-            };
-
-            let bundle = Bundle {
-                format: FORMAT,
-                kind: Kind::Bundle,
-                bundle: name.clone(),
-                revision,
-                updated_at: Utc::now(),
-                updated_by: author.clone(),
-                restored_from: None,
-                recipients: refs(&recipients),
+            let draft = Draft {
+                name,
                 secrets,
+                restored_from: None,
+                newest: current.as_ref().map(|bundle| bundle.revision),
+                readers: current.as_ref().map(|bundle| &bundle.recipients),
             };
-            if self.write(&bundle, recipients.values()).await? == Created::Yes {
-                return self
-                    .drop_removed(bundle, recipients, registry.revision)
-                    .await
-                    .map_err(|(revision, source)| Error::RecipientsUnconfirmed {
-                        revision,
-                        source: Box::new(source),
-                    });
+            if let Some(bundle) = &current
+                && bundle.secrets == draft.secrets
+                && bundle.recipients == refs(&registry.recipients_of(name))
+            {
+                return Ok(WriteOutcome {
+                    revision: bundle.revision,
+                    changed: false,
+                    pending_recipients: Vec::new(),
+                });
+            }
+            if let Some(outcome) = self.commit(draft, &registry, new_recipients).await? {
+                return Ok(outcome);
             }
             self.retry.wait(attempt).await;
         }
-        Err(Error::TooManyConflicts {
+        Err(self.too_many_conflicts(Stream::Bundle(name.clone())))
+    }
+
+    /// Writes the contents of an earlier revision as the next one.
+    ///
+    /// This also repairs a bundle whose newest revision is damaged or was
+    /// written by someone who was not allowed to.
+    pub async fn rollback_bundle(
+        &self,
+        name: &BundleName,
+        to: Revision,
+        new_recipients: &NewRecipients,
+    ) -> Result<WriteOutcome> {
+        let stream = Stream::Bundle(name.clone());
+        for attempt in 0..self.retry.attempts {
+            let newest = self
+                .log
+                .latest(&stream)
+                .await?
+                .ok_or_else(|| Error::BundleNotFound(name.clone()))?;
+            let current = match self.bundle_at(name, newest).await {
+                Ok(bundle) => Some(bundle),
+                Err(
+                    Error::Corrupt { .. }
+                    | Error::Misplaced { .. }
+                    | Error::Untrusted { .. }
+                    | Error::NotARecipient {
+                        stream: Stream::Bundle(_),
+                        ..
+                    },
+                ) => None,
+                Err(error) => return Err(error),
+            };
+            let source = self.bundle_at(name, to).await?;
+            let registry = self.registry().await?;
+            let draft = Draft {
+                name,
+                secrets: source.secrets,
+                restored_from: Some(to),
+                newest: Some(newest),
+                readers: Some(
+                    current
+                        .as_ref()
+                        .map_or(&source.recipients, |b| &b.recipients),
+                ),
+            };
+            if let Some(outcome) = self.commit(draft, &registry, new_recipients).await? {
+                return Ok(outcome);
+            }
+            self.retry.wait(attempt).await;
+        }
+        Err(self.too_many_conflicts(stream))
+    }
+
+    fn too_many_conflicts(&self, stream: Stream) -> Error {
+        Error::TooManyConflicts {
             stream,
             attempts: self.retry.attempts,
-        })
+        }
+    }
+
+    /// Writes the next revision of a bundle, or returns `None` if someone else did.
+    async fn commit(
+        &self,
+        draft: Draft<'_>,
+        registry: &Registry,
+        new_recipients: &NewRecipients,
+    ) -> Result<Option<WriteOutcome>> {
+        let (author, entry) = registry.find_active(&self.public)?;
+        if !entry.scope.includes(draft.name) {
+            return Err(Error::OutOfScope(draft.name.clone()));
+        }
+        let recipients = registry.recipients_of(draft.name);
+        if let Some(readers) = draft.readers {
+            let refused: Vec<Label> = recipients
+                .iter()
+                .filter(|(_, key)| {
+                    let fingerprint = key.fingerprint();
+                    !readers.iter().any(|r| r.fingerprint == fingerprint)
+                        && !new_recipients.allows(key)
+                })
+                .map(|(label, _)| label.clone())
+                .collect();
+            if !refused.is_empty() {
+                return Err(Error::NewRecipients(refused));
+            }
+        }
+        let bundle = Bundle {
+            format: FORMAT,
+            kind: Kind::Bundle,
+            store: registry.store.clone(),
+            bundle: draft.name.clone(),
+            revision: match draft.newest {
+                None => Revision::FIRST,
+                Some(newest) => next(&Stream::Bundle(draft.name.clone()), newest)?,
+            },
+            updated_at: Utc::now(),
+            updated_by: author.clone(),
+            restored_from: draft.restored_from,
+            recipients: refs(&recipients),
+            secrets: draft.secrets,
+        };
+        if self.write(&bundle, recipients.values()).await? == Created::Conflict {
+            return Ok(None);
+        }
+        self.drop_removed(bundle, recipients, registry.revision)
+            .await
+            .map(Some)
+            .map_err(|(revision, source)| Error::RecipientsUnconfirmed {
+                revision,
+                source: Box::new(source),
+            })
     }
 
     /// Re-encrypts a bundle just written if an identity was removed meanwhile.
@@ -313,64 +491,119 @@ impl Vault {
         }
     }
 
-    /// Changes the registry and encrypts it to every active identity.
+    /// Adds an identity, or widens the scope of one that is already active.
     ///
-    /// This does not re-encrypt any bundles. As with [`Self::update_bundle`],
-    /// `change` may run more than once.
-    pub async fn update_registry<F>(&self, mut change: F) -> Result<Registry>
-    where
-        F: FnMut(&mut BTreeMap<Label, IdentityEntry>) -> Result<()>,
-    {
-        let stream = Stream::Registry;
+    /// This does not re-encrypt any bundles. The new identity can read a bundle
+    /// from its next revision onwards.
+    pub async fn add_identity(
+        &self,
+        label: &Label,
+        identity: &PublicIdentity,
+        scope: &Scope,
+    ) -> Result<Registry> {
         for attempt in 0..self.retry.attempts {
             let current = self.registry().await?;
             let author = current.find_active(&self.public)?.0.clone();
             let mut identities = current.identities.clone();
-            change(&mut identities)?;
-            if identities == current.identities {
-                return Ok(current);
+            match identities.get_mut(label) {
+                Some(entry) if entry.identity() != *identity => {
+                    return Err(Error::InvalidRegistryChange(format!(
+                        "{label} already exists with different keys"
+                    )));
+                }
+                Some(entry) => entry.scope = entry.scope.union(scope),
+                None => {
+                    identities.insert(
+                        label.clone(),
+                        IdentityEntry {
+                            public_key: identity.encryption.clone(),
+                            signing_key: identity.signing,
+                            scope: scope.clone(),
+                            status: IdentityStatus::Active,
+                            added_by: author.clone(),
+                            added_at: Utc::now(),
+                            signed_until: BTreeMap::new(),
+                        },
+                    );
+                }
             }
-            let registry = Registry {
-                format: FORMAT,
-                kind: Kind::Registry,
-                revision: next(&stream, current.revision)?,
-                updated_at: Utc::now(),
-                updated_by: author,
-                identities,
-            };
-            registry
-                .check()
-                .and_then(|()| registry.check_follows(&current.identities))
-                .map_err(Error::InvalidRegistryChange)?;
-            let recipients = registry.active().map(|(_, entry)| &entry.public_key);
-            if self.write(&registry, recipients).await? == Created::Yes {
+            if let Some(registry) = self.replace_registry(current, author, identities).await? {
                 return Ok(registry);
             }
             self.retry.wait(attempt).await;
         }
-        Err(Error::TooManyConflicts {
-            stream,
-            attempts: self.retry.attempts,
-        })
+        Err(self.too_many_conflicts(Stream::Registry))
     }
 
-    async fn read_latest<T: Payload>(&self, stream: &Stream) -> Result<Option<T>> {
-        let Some(revision) = self.log.latest(stream).await? else {
-            return Ok(None);
+    /// Revokes an identity.
+    ///
+    /// This does not re-encrypt any bundles, and the identity can read each one
+    /// until that happens.
+    pub async fn revoke_identity(&self, label: &Label) -> Result<Registry> {
+        for attempt in 0..self.retry.attempts {
+            let current = self.registry().await?;
+            let author = current.find_active(&self.public)?.0.clone();
+            let mut identities = current.identities.clone();
+            let entry = identities
+                .get_mut(label)
+                .ok_or_else(|| Error::IdentityNotFound(label.clone()))?;
+            if entry.status == IdentityStatus::Revoked {
+                return Ok(current);
+            }
+            entry.status = IdentityStatus::Revoked;
+            for name in self.log.bundles().await? {
+                if entry.scope.includes(&name)
+                    && let Some(newest) = self.log.latest(&Stream::Bundle(name.clone())).await?
+                {
+                    entry.signed_until.insert(name, newest);
+                }
+            }
+            if let Some(registry) = self.replace_registry(current, author, identities).await? {
+                return Ok(registry);
+            }
+            self.retry.wait(attempt).await;
+        }
+        Err(self.too_many_conflicts(Stream::Registry))
+    }
+
+    /// Writes the next registry, or returns `None` if someone else did.
+    async fn replace_registry(
+        &self,
+        current: Registry,
+        author: Label,
+        identities: BTreeMap<Label, IdentityEntry>,
+    ) -> Result<Option<Registry>> {
+        if identities == current.identities {
+            return Ok(Some(current));
+        }
+        let registry = Registry {
+            format: FORMAT,
+            kind: Kind::Registry,
+            store: current.store.clone(),
+            revision: next(&Stream::Registry, current.revision)?,
+            updated_at: Utc::now(),
+            updated_by: author,
+            identities,
         };
-        let bytes = self.log.read(stream, revision).await?;
-        let payload = self.open(stream, revision, &bytes)?;
-        self.log.accept(stream, revision, &bytes)?;
-        Ok(Some(payload))
+        registry
+            .check()
+            .and_then(|()| registry.check_follows(&current))
+            .map_err(Error::InvalidRegistryChange)?;
+        let recipients: Vec<PublicIdentity> = registry
+            .active()
+            .map(|(_, entry)| entry.identity())
+            .collect();
+        let created = self.write(&registry, &recipients).await?;
+        Ok((created == Created::Yes).then_some(registry))
     }
 
     async fn write<'a, T: Payload>(
         &self,
         payload: &T,
-        recipients: impl IntoIterator<Item = &'a PublicKey>,
+        recipients: impl IntoIterator<Item = &'a PublicIdentity>,
     ) -> Result<Created> {
         let (stream, revision) = (payload.stream(), payload.revision());
-        let ciphertext = seal(payload, recipients)?;
+        let ciphertext = seal(payload, &self.key, recipients)?;
         let created = self.log.create(&stream, revision, &ciphertext).await?;
         if created == Created::Yes {
             self.log.accept(&stream, revision, &ciphertext)?;
@@ -378,8 +611,13 @@ impl Vault {
         Ok(created)
     }
 
-    fn open<T: Payload>(&self, stream: &Stream, revision: Revision, bytes: &[u8]) -> Result<T> {
-        let json = crypto::decrypt(&self.key, bytes).map_err(|error| match error {
+    fn open<T: Payload>(
+        &self,
+        stream: &Stream,
+        revision: Revision,
+        bytes: &[u8],
+    ) -> Result<Signed<T>> {
+        let plaintext = crypto::decrypt(&self.key, bytes).map_err(|error| match error {
             age::DecryptError::NoMatchingKeys => Error::NotARecipient {
                 stream: stream.clone(),
                 revision,
@@ -390,17 +628,19 @@ impl Vault {
                 reason: other.to_string(),
             },
         })?;
-        model::parse(stream, revision, &json)
+        model::parse(stream, revision, plaintext)
     }
 }
 
-fn seal<'a, T: Payload>(
+/// Signs a payload, then encrypts it.
+pub(crate) fn seal<'a, T: Payload>(
     payload: &T,
-    recipients: impl IntoIterator<Item = &'a PublicKey>,
+    key: &IdentityKey,
+    recipients: impl IntoIterator<Item = &'a PublicIdentity>,
 ) -> Result<Bytes> {
-    let mut json = Zeroizing::new(Vec::new());
-    serde_json::to_writer(&mut *json, payload).map_err(|e| age::EncryptError::Io(e.into()))?;
-    Ok(crypto::encrypt(recipients, &json)?.into())
+    let plaintext = model::sign(payload, key)?;
+    let recipients = recipients.into_iter().map(|identity| &identity.encryption);
+    Ok(crypto::encrypt(recipients, &plaintext)?.into())
 }
 
 fn next(stream: &Stream, revision: Revision) -> Result<Revision> {

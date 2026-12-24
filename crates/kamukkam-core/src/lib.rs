@@ -5,10 +5,16 @@
 //! does not already exist. That one primitive provides history, conflict
 //! detection and safe concurrent writes without bucket versioning or locks.
 //!
+//! Every revision is signed inside its encryption. The registry says who may
+//! sign what, and each registry revision is vouched for by the one before it.
+//!
 //! [`Vault`] is the entry point.
 
+mod anchor;
 mod crypto;
 mod error;
+#[cfg(test)]
+mod forgery;
 mod log;
 mod model;
 mod name;
@@ -18,7 +24,8 @@ mod vault;
 mod witness;
 
 pub use age::secrecy;
-pub use crypto::{Fingerprint, IdentityKey, PublicKey};
+pub use anchor::Anchor;
+pub use crypto::{Fingerprint, IdentityKey, PublicIdentity, PublicKey, VerifyingKey};
 pub use error::{Error, Result};
 pub use log::RevisionInfo;
 pub use model::{

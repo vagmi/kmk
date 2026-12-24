@@ -22,7 +22,6 @@
 ### Non-goals for v1
 
 - Roles or administrators (section 5)
-- Signed revisions (section 9.3)
 - Keeping Podman's own copies of secrets off disk
 - Dynamic or short-lived credentials
 - Hiding bundle names, revision counts, object sizes or timestamps from someone who can list the bucket
@@ -34,18 +33,35 @@
 | **Identity** | A keypair belonging to one developer, VM or recovery key, known by a label |
 | **Bundle** | A named set of key/value secrets, usually one per application |
 | **Scope** | The bundles an identity can decrypt: a list of names, or `*` for all |
-| **Registry** | The encrypted list of identities and their scopes |
+| **Registry** | The encrypted, signed list of identities and their scopes |
+| **Trust code** | A short code naming one registry revision, which tells a new machine where to start |
 | **Revision** | One immutable, numbered version of a bundle or the registry |
 
 ## 3. Cryptography
 
 - **Library:** the `age` crate, 0.13 or later, using its native post-quantum hybrid keys (`mlkem768x25519`).
-- **Public key:** `age1pq1...`, about 1,960 characters. Commands accept it from a file or stdin, not as an argument.
-- **Private key:** `AGE-SECRET-KEY-PQ-1...`
-- **Fingerprint:** SHA-256 of the public key string. People compare fingerprints when onboarding.
+- **Private key:** `AGE-SECRET-KEY-PQ-1...`. This is the only secret an identity has.
+- **Signing key:** Ed25519, derived from the private key with HKDF-SHA256 and the context `kamukkam ed25519 signing key v1`. Ed25519 is not post-quantum. Unlike encryption, a signature only has to resist forgery while it is in use, and keys and signatures name their algorithm so that it can be replaced.
+- **Public identity:** two lines, holding the encryption key (`age1pq1...`, about 1,960 characters) and the signing key (`ed25519:...`). Commands accept it from a file or stdin, not as an argument.
+- **Fingerprint:** SHA-256 of the public identity, so it covers both keys. People compare fingerprints when onboarding.
 - **Multiple recipients:** each object is encrypted to several public keys, and any one of the matching private keys can decrypt it.
 
-Every stored object is a standard age file. If kamukkam is unavailable, any age implementation that supports these keys can decrypt it. This has been checked with the Go `age` tool, version 1.4.0.
+### Signed payloads
+
+Each payload is signed, then encrypted. The plaintext of every object is two lines:
+
+```text
+{"signature":"ed25519:..."}
+{"format":1,"kind":"bundle",...}
+```
+
+The signature covers the exact bytes of the second line, after the prefix `kamukkam signed payload v1` and a newline. Keeping it inside the encryption means each revision is still one object, written in one step.
+
+### Recovery without kamukkam
+
+Every stored object is a standard age file. If kamukkam is unavailable, any age implementation that supports these keys can decrypt it. This has been checked with the Go `age` tool, version 1.4.0: `age -d -i identity.key 00000042.age | tail -n1`.
+
+### Memory
 
 Plaintext and key material are held in zeroizing buffers where the libraries allow it. This is best effort, because parsers and allocators may make copies.
 
@@ -89,6 +105,7 @@ This JSON exists only in memory, before encryption or after decryption:
 {
   "format": 1,
   "kind": "bundle",
+  "store": "sha256:...",
   "bundle": "myapp",
   "revision": 42,
   "updated_at": "2026-12-24T12:00:00Z",
@@ -106,7 +123,8 @@ This JSON exists only in memory, before encryption or after decryption:
 ```
 
 - `recipients` records who this revision was encrypted to, so drift from the registry can be detected.
-- `updated_by` is informational and is not authenticated.
+- `store` is a random identifier chosen by `init`. It stops a bundle signed for one store from being accepted by another.
+- `updated_by` is the signer.
 - Decoded values must be between 1 and 511,999 bytes, which is Podman's limit.
 
 ### 4.4 Registry payload
@@ -115,12 +133,14 @@ This JSON exists only in memory, before encryption or after decryption:
 {
   "format": 1,
   "kind": "registry",
+  "store": "sha256:...",
   "revision": 2,
   "updated_at": "2026-12-24T12:00:00Z",
   "updated_by": "dev-laptop",
   "identities": {
     "dev-laptop": {
       "public_key": "age1pq1...",
+      "signing_key": "ed25519:...",
       "scope": "*",
       "status": "active",
       "added_by": "dev-laptop",
@@ -128,6 +148,7 @@ This JSON exists only in memory, before encryption or after decryption:
     },
     "vm-prod-01": {
       "public_key": "age1pq1...",
+      "signing_key": "ed25519:...",
       "scope": ["myapp"],
       "status": "active",
       "added_by": "dev-laptop",
@@ -137,23 +158,42 @@ This JSON exists only in memory, before encryption or after decryption:
 }
 ```
 
-The registry is encrypted to every active identity, so all of them can see every label, public key and scope. The recipients of a bundle are the active identities whose scope includes it.
+The registry is encrypted to every active identity, so all of them can see every label, key and scope. The recipients of a bundle are the active identities whose scope includes it.
 
-Labels are never reused. A revoked identity stays in the registry with the status `revoked`, and cannot be reactivated. Every public key belongs to one identity, and at least one active identity must have scope `*`.
+Labels are never reused. A revoked identity stays in the registry with the status `revoked`, and cannot be reactivated. Every key belongs to one identity, and at least one active identity must have scope `*`.
 
 Unknown fields are rejected when reading a bundle or the registry. Any change to their fields needs a new `format` number.
 
 ### 4.5 Reading
 
+For a bundle:
+
 1. List the revisions and select the highest.
 2. Reject it if it is lower than the highest revision this machine has seen, or if a known revision has different content.
 3. Download and decrypt it.
 4. Reject it if `format` is unsupported, or if `kind`, `bundle` or `revision` does not match the object's path.
-5. Record the revision and the ciphertext hash locally.
+5. Read the registry, **after** the bundle, and check the signer (section 4.6).
+6. Record the revision and the ciphertext hash locally.
 
-Step 4 prevents an old revision, or another bundle, from being copied to a new path and accepted.
+Step 4 prevents an old revision, or another bundle, from being copied to a new path and accepted. Nothing is recorded until every check has passed, so deleting a forged object restores normal use.
 
-### 4.6 Writing
+For the registry, start from the revision this machine last accepted and check each later one in turn. A machine that has never used the store needs a trust code first (section 5.3).
+
+### 4.6 Who may sign what
+
+**Bundles.** The signer must be in the registry, with a scope that includes the bundle, and the `store` must match. A revoked identity's signatures remain valid up to the revision recorded for that bundle in `signed_until`, which is set when it is revoked. This keeps history readable without letting it sign anything new.
+
+**Registry.** Each revision must be signed by an identity that was active in the previous revision. The signer:
+
+- can add identities, and widen the scope of existing ones, but only within its own scope
+- can revoke identities, but only those whose scope is within its own
+- cannot revoke itself
+
+For existing identities, keys and origin never change, scope is never reduced, and revocation is permanent.
+
+Readers check all of this, not only writers, because a peer could use a modified client.
+
+### 4.7 Writing
 
 1. Read the current bundle at revision N, **then** the current registry.
 2. Apply the change and work out the recipients from the registry.
@@ -167,7 +207,9 @@ The order in step 1 matters. It ensures a writer cannot combine a newly re-encry
 
 If step 2 would **add** a recipient who was not on revision N, `secret set`, `secret delete` and `secret rollback` show the new recipient and ask for confirmation. Non-interactive use requires `--allow-new-recipients`. This exposes unexpected registry changes and unfinished onboarding.
 
-### 4.7 Operations across several objects
+The registry is written in the same way, without steps 1 and 5.
+
+### 4.8 Operations across several objects
 
 Object stores have no transactions across objects. `identity add` and `identity remove` write the registry first, then re-encrypt each affected bundle. Both can be rerun safely after an interruption. `kamukkam status` reports every readable bundle whose recipients do not match the registry, and `secret reencrypt` repairs them.
 
@@ -175,7 +217,7 @@ Object stores have no transactions across objects. `identity add` and `identity 
 
 All identities are peers. There are no administrators or roles, and identities differ only in scope. Any identity with bucket write access can onboard another.
 
-The CLI refuses to grant a scope wider than the caller's own. Section 9.2 describes the limits of that check.
+An identity cannot grant a scope wider than its own. Every reader enforces this (section 4.6).
 
 ### 5.1 First developer
 
@@ -187,7 +229,7 @@ kamukkam init --store gs://example-secrets/prod --label dev-laptop
 2. Generate a keypair, saving the private key with mode `0600`.
 3. Create registry revision 1 with this identity and scope `*`.
 4. Try to create revision 1 again and require the store to reject it. This confirms that create-if-absent works, without leaving a test object behind.
-5. Save the local configuration and recommend adding a recovery key.
+5. Trust this registry, save the local configuration and recommend adding a recovery key.
 
 ### 5.2 Recovery key
 
@@ -208,7 +250,7 @@ On the new machine:
 kamukkam identity keygen --label vm-prod-01 --store gs://example-secrets/prod
 ```
 
-This saves the private key and configuration, writes the public key to a file, and prints its fingerprint. It does not contact the store.
+This saves the private key and configuration, writes the public identity to a file, and prints its fingerprint. It does not contact the store.
 
 On a machine that is already onboarded:
 
@@ -217,6 +259,16 @@ kamukkam identity add --label vm-prod-01 --pubkey-file vm-prod-01.pub --scope my
 ```
 
 This shows the fingerprint, which should be compared with the one on the new machine. After confirmation it updates the registry and re-encrypts the bundles in scope. The new identity can read those bundles from the new revisions onwards, but not earlier ones.
+
+It then prints a trust code. Back on the new machine:
+
+```bash
+kamukkam identity trust 7-3f2a9c...
+```
+
+The code names a registry revision and 128 bits of its hash. It is not secret, but it must arrive by a route an attacker cannot alter, such as the SSH session used to set up the machine. The machine refuses to use the store without it, and refuses a registry that does not match. The code still works if the registry has changed since.
+
+Running `identity add` again for the same identity widens its scope. To reduce a scope, remove the identity and add a new one.
 
 Bucket access is granted separately, through the cloud provider.
 
@@ -229,11 +281,13 @@ kamukkam identity remove --label vm-prod-01
 This marks the identity as revoked, then re-encrypts the registry and each bundle that included it. The command:
 
 - refuses to remove the caller, or the last active identity with scope `*`
-- lists affected bundles that the caller cannot read, which another peer must re-encrypt
+- refuses to remove an identity whose scope is wider than the caller's, so the caller can always re-encrypt every affected bundle
 - lists every secret the removed identity could read and recommends rotating it
 - reminds the user to remove the identity's bucket access
 
 Removal cannot take back what an identity has already read. Until its bucket access is removed, it can also still download and decrypt old revisions.
+
+If the removed identity writes a bundle at the same moment, that revision may not be accepted afterwards. Re-encryption must then restore the last accepted one, in the same way as a rollback.
 
 ## 6. Bucket permissions
 
@@ -263,7 +317,8 @@ The object store decides who can write. Because revisions are never overwritten,
 | Command | Purpose |
 |---|---|
 | `identity keygen --label <name> [--store <url>] [--output <file>]` | Generate a keypair offline |
-| `identity show` | Print the local public key and fingerprint |
+| `identity show` | Print the local public identity, fingerprint and current trust code |
+| `identity trust <code>` | Start trusting a store on a new machine |
 | `identity list` | List identities, scopes and status |
 | `identity add --label <name> --pubkey-file <file\|-> --scope <a,b\|*>` | Onboard an identity |
 | `identity remove --label <name>` | Revoke an identity |
@@ -285,7 +340,7 @@ The object store decides who can write. Because revisions are never overwritten,
 - `set` creates the bundle if needed, provided the caller's scope includes it.
 - `delete` does not erase the value from earlier revisions.
 
-**Rollback** decrypts the chosen revision, re-encrypts its contents to the **current** recipients, and writes the result as the next revision. For example, rolling back from 42 to 40 creates 43. The caller must have been a recipient of the chosen revision. The command warns that credentials rotated since then will return to their old values.
+**Rollback** decrypts the chosen revision, re-encrypts its contents to the **current** recipients, and writes the result as the next revision. For example, rolling back from 42 to 40 creates 43. The caller must have been a recipient of the chosen revision. Rollback also works when the newest revision is damaged or forged, which makes it the way to repair a bundle. The command warns that credentials rotated since then will return to their old values.
 
 ### Hosts
 
@@ -409,7 +464,9 @@ This is how Podman secrets work, and v1 accepts it. kamukkam's responsibility en
 
 ### 8.6 Cache
 
-The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, plus the highest revision and hash seen for each. It never contains plaintext. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
+The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, but never plaintext. It can be deleted safely. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
+
+The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/seen.json`. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
 
 A removed host can still decrypt what is in its cache.
 
@@ -420,25 +477,19 @@ A removed host can still decrypt what is in its cache.
 | Attacker has | Outcome |
 |---|---|
 | Bucket read access | Sees names, sizes and timestamps, but no secret values |
-| Bucket write access, but no identity key | Cannot read secrets. Reusing old or unrelated objects is detected. Can forge an object only with the recipients' public keys |
+| Bucket write access, but no identity key | Cannot read, forge or reuse anything, even with every public key. Can block access by adding junk, until it is deleted |
 | A leaked developer cloud credential | As above. Cannot overwrite or delete history |
 | Bucket delete access | Can destroy data. Hosts that have seen a newer revision refuse an older one |
 | A compromised VM | Can read the secrets in that VM's scope and the registry. Cannot change the store |
-| A stolen developer key and bucket write access | Can read and change everything in that developer's scope |
+| A stolen identity key and bucket write access | Can read and change everything in that identity's scope, but cannot widen it |
 
 ### 9.2 Known limits
 
-- **Writers are trusted.** An identity with bucket write access could bypass the CLI and widen its own scope in the registry. Another peer's next re-encryption could then grant it access. The confirmation in section 4.6 makes this visible for ordinary writes, but `identity` commands and `secret reencrypt` follow the registry. Read-only VMs keep this risk to developers.
-- **Authorship is not proven.** Encryption does not show who wrote an object.
-- **New hosts have no history.** A host reading the store for the first time cannot tell that newer revisions were deleted.
+- **A stolen key with scope `*` and bucket write access has full control.** Signatures cannot tell its owner and the thief apart. It must be removed by another identity with scope `*`.
+- **New hosts have no history.** A host reading the store for the first time cannot tell that newer bundle revisions were deleted.
 - **Old revisions remain readable** to their original recipients, so removing an identity must be followed by rotating secrets.
-- **Public keys should not be published.** They are not secret by design, but someone with bucket write access needs them to forge an object.
-
-### 9.3 Signatures
-
-Signatures are left out of v1. They would stop someone who has bucket write access and the public keys, but no identity, from forging an object. They would not stop a stolen peer identity, since every peer could sign.
-
-They could be added later as separate objects beside each revision, leaving the age files unchanged. Existing hosts would need a trusted registry revision as a starting point.
+- **The registry's history must be kept.** Machines check every registry revision since the last one they accepted, so none of those can be deleted.
+- **Junk blocks access.** Someone with bucket write access can add an invalid revision, and readers stop instead of using an older one. An identity that can delete objects must remove it. Rollback can also repair a bundle.
 
 ## 10. Configuration
 
@@ -470,13 +521,14 @@ failure_backoff = "30s"
 | CLI | `clap` |
 | Async runtime | `tokio` |
 | Serialisation | `serde`, `serde_json`, `toml` |
+| Signing | `ed25519-dalek` 3, `hkdf` |
 | Secret memory | `secrecy`, `zeroize` |
 
 The repository is a Cargo workspace:
 
 | Crate | Contents |
 |---|---|
-| `kamukkam-core` | Library: encryption, payloads, revisions, conflict handling and validation. It has no user interface and does not read configuration |
+| `kamukkam-core` | Library: encryption, signatures, payloads, revisions, conflict handling and validation. It has no user interface and does not read configuration |
 | `kamukkam-cli` | The `kamukkam` command |
 
 Further command line tools can be added as crates that use the core library.
@@ -502,9 +554,9 @@ Rootless hosts need `dbus-user-session` installed before the user's systemd sess
 
 ### M1: Core (done, 2026-12-24)
 
-Payloads, encryption, revisions, conflict handling and validation, tested against a `file://` store.
+Payloads, encryption, signatures, revisions, conflict handling and validation, tested against a `file://` store.
 
-**Done when:** concurrent writers lose no updates, and copied, renamed or rolled-back objects are rejected.
+**Done when:** concurrent writers lose no updates, and copied, renamed, rolled-back or forged objects are rejected.
 
 ### M2: Secrets on GCS
 
@@ -534,8 +586,7 @@ S3 and EC2, including the create-only bucket policy, local AWS profiles and inst
 
 - Keeping Podman's plaintext on tmpfs
 - Protecting private keys with `systemd-creds` or an OS keyring
-- `prune` for old revisions
-- Signed revisions
+- `prune` for old bundle revisions
 
 ## 13. Open questions
 

@@ -127,7 +127,7 @@ impl ObjectStore for Faulty {
     }
 }
 
-fn faulty(fault: Fault, times: u32) -> (Arc<Faulty>, Vault) {
+async fn faulty(fault: Fault, times: u32) -> (Arc<Faulty>, Vault) {
     let store = Arc::new(Faulty {
         inner: InMemory::new(),
         fault,
@@ -135,13 +135,13 @@ fn faulty(fault: Fault, times: u32) -> (Arc<Faulty>, Vault) {
         after_read: Mutex::new(None),
     });
     let dynamic: Arc<dyn ObjectStore> = store.clone();
-    let vault = open(&dynamic, &IdentityKey::generate());
+    let vault = open(&dynamic, &IdentityKey::generate()).await;
     (store, vault)
 }
 
 #[tokio::test]
 async fn init_rejects_a_store_that_ignores_create() {
-    let (_, vault) = faulty(Fault::IgnoresCreate, u32::MAX);
+    let (_, vault) = faulty(Fault::IgnoresCreate, u32::MAX).await;
     assert!(matches!(
         vault.init(label("dev")).await,
         Err(Error::CreateIfAbsentUnsupported)
@@ -151,14 +151,14 @@ async fn init_rejects_a_store_that_ignores_create() {
 #[tokio::test]
 async fn init_runs_once() {
     let f = fixture().await;
-    let newcomer = open(&f.store, &IdentityKey::generate());
+    let newcomer = open(&f.store, &IdentityKey::generate()).await;
     assert!(matches!(
         newcomer.init(label("dev")).await,
         Err(Error::AlreadyInitialised)
     ));
     let empty: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     assert!(matches!(
-        open(&empty, &f.key).registry().await,
+        open(&empty, &f.key).await.registry().await,
         Err(Error::NotInitialised)
     ));
 }
@@ -166,7 +166,7 @@ async fn init_runs_once() {
 #[tokio::test]
 async fn a_write_that_landed_is_not_repeated() {
     for fault in [Fault::LosesResponses, Fault::ConflictsWithItself] {
-        let (store, vault) = faulty(fault, 0);
+        let (store, vault) = faulty(fault, 0).await;
         vault.init(label("dev")).await.unwrap();
         store.remaining.store(1, Ordering::SeqCst);
         let mut runs = 0;
@@ -184,7 +184,7 @@ async fn a_write_that_landed_is_not_repeated() {
 
 #[tokio::test]
 async fn a_write_that_failed_is_an_error() {
-    let (store, vault) = faulty(Fault::RefusesWrites, 0);
+    let (store, vault) = faulty(Fault::RefusesWrites, 0).await;
     vault.init(label("dev")).await.unwrap();
     store.remaining.store(1, Ordering::SeqCst);
     assert!(matches!(
@@ -196,17 +196,18 @@ async fn a_write_that_failed_is_an_error() {
 
 #[tokio::test]
 async fn a_removal_between_two_reads_is_respected() {
-    let (store, _) = faulty(Fault::RefusesWrites, 0);
+    let (store, _) = faulty(Fault::RefusesWrites, 0).await;
     let dynamic: Arc<dyn ObjectStore> = store.clone();
     let dev = IdentityKey::generate();
-    let vault = open(&dynamic, &dev);
+    let vault = open(&dynamic, &dev).await;
     vault.init(label("dev")).await.unwrap();
-    let vm = entry(&IdentityKey::generate(), Scope::All);
-    add(&vault, "vm", vm.clone()).await.unwrap();
+    add(&vault, "vm", &IdentityKey::generate(), Scope::All)
+        .await
+        .unwrap();
     set(&vault, "myapp", "password", "one").await.unwrap();
 
     // A write reads a bundle and the registry. Remove `vm` between the two.
-    let other = open(&dynamic, &dev);
+    let other = open(&dynamic, &dev).await;
     *store.after_read.lock().unwrap() = Some(Box::pin(async move {
         revoke(&other, "vm").await.unwrap();
         other

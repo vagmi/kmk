@@ -22,6 +22,16 @@ pub enum Error {
 
     #[error("the store has no registry; it has not been initialised")]
     NotInitialised,
+    #[error(
+        "this machine does not know which registry to trust; it needs the code from an existing identity"
+    )]
+    NotTrusted,
+    #[error("the store's registry does not match the trust code")]
+    AnchorMismatch,
+    #[error("this machine already trusts a different registry revision")]
+    AlreadyTrusted,
+    #[error("invalid trust code")]
+    InvalidAnchor,
     #[error("the store already has a registry")]
     AlreadyInitialised,
     #[error("the store does not support create-if-absent, which kamukkam requires")]
@@ -39,6 +49,8 @@ pub enum Error {
     NotARecipient { stream: Stream, revision: Revision },
     #[error("this write would give new identities access: {}", join(.0))]
     NewRecipients(Vec<Label>),
+    #[error("identity {0} does not exist")]
+    IdentityNotFound(Label),
     #[error("invalid registry change: {0}")]
     InvalidRegistryChange(String),
 
@@ -53,6 +65,13 @@ pub enum Error {
     /// A revision this machine has already seen now has different content.
     #[error("{stream} revision {revision} has changed since it was last seen")]
     ContentChanged { stream: Stream, revision: Revision },
+    /// Written by someone who was not allowed to write it.
+    #[error("{stream} revision {revision} is not trusted: {reason}")]
+    Untrusted {
+        stream: Stream,
+        revision: Revision,
+        reason: String,
+    },
     /// The decrypted payload belongs at a different path.
     #[error("{stream} revision {revision} contains a different object: {found}")]
     Misplaced {
@@ -86,6 +105,8 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    #[error("the system could not provide random numbers: {0}")]
+    Random(getrandom::Error),
     #[error("encryption failed: {0}")]
     Encrypt(#[from] age::EncryptError),
     #[error("object store: {0}")]

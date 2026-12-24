@@ -2,9 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use chrono::Utc;
+use futures::TryStreamExt;
 use kamukkam_core::*;
 use object_store::{ObjectStore, ObjectStoreExt, local::LocalFileSystem, path::Path};
+use sha2::{Digest, Sha256};
 
 pub const PREFIX: &str = "test/prod";
 
@@ -15,11 +16,25 @@ pub struct Fixture {
     pub vault: Vault,
 }
 
-pub fn open(store: &Arc<dyn ObjectStore>, key: &IdentityKey) -> Vault {
-    open_with(store, key, Arc::new(MemoryWitness::default()))
+/// Opens the store as if on a new machine, trusting its newest registry. An
+/// identity that is not in the registry yet is left without trust.
+pub async fn open(store: &Arc<dyn ObjectStore>, key: &IdentityKey) -> Vault {
+    open_with(store, key, Arc::new(MemoryWitness::default())).await
 }
 
-pub fn open_with(
+pub async fn open_with(
+    store: &Arc<dyn ObjectStore>,
+    key: &IdentityKey,
+    witness: Arc<dyn Witness>,
+) -> Vault {
+    let vault = untrusting(store, key, witness);
+    if let Some(anchor) = newest_registry(store).await {
+        let _ = vault.trust(&anchor).await;
+    }
+    vault
+}
+
+pub fn untrusting(
     store: &Arc<dyn ObjectStore>,
     key: &IdentityKey,
     witness: Arc<dyn Witness>,
@@ -31,13 +46,30 @@ pub fn open_with(
     })
 }
 
+/// Works out a trust code independently of the library.
+pub async fn newest_registry(store: &Arc<dyn ObjectStore>) -> Option<Anchor> {
+    let objects: Vec<_> = store
+        .list(Some(&path("registry")))
+        .try_collect()
+        .await
+        .unwrap();
+    let newest = objects.into_iter().map(|o| o.location).max()?;
+    let number: u32 = newest.filename()?.strip_suffix(".age")?.parse().unwrap();
+    let bytes = store.get(&newest).await.unwrap().bytes().await.unwrap();
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("{number}-{}", &hex[..32]).parse().unwrap())
+}
+
 /// An initialised store on the local file system, with one identity, `dev`.
 pub async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> =
         Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
     let key = IdentityKey::generate();
-    let vault = open(&store, &key);
+    let vault = open(&store, &key).await;
     vault.init(label("dev")).await.unwrap();
     Fixture {
         dir,
@@ -86,36 +118,18 @@ pub async fn get(vault: &Vault, name: &str, k: &str) -> Option<String> {
     Some(String::from_utf8(value.expose().to_vec()).unwrap())
 }
 
-pub fn entry(key: &IdentityKey, scope: Scope) -> IdentityEntry {
-    IdentityEntry {
-        public_key: key.public(),
-        scope,
-        status: IdentityStatus::Active,
-        added_by: label("dev"),
-        added_at: Utc::now(),
-    }
-}
-
 pub fn only(names: &[&str]) -> Scope {
     Scope::Bundles(names.iter().map(|name| bundle(name)).collect())
 }
 
-pub async fn add(vault: &Vault, name: &str, new: IdentityEntry) -> Result<Registry> {
+pub async fn add(vault: &Vault, name: &str, key: &IdentityKey, scope: Scope) -> Result<Registry> {
     vault
-        .update_registry(|identities| {
-            identities.insert(label(name), new.clone());
-            Ok(())
-        })
+        .add_identity(&label(name), &key.public(), &scope)
         .await
 }
 
 pub async fn revoke(vault: &Vault, name: &str) -> Result<Registry> {
-    vault
-        .update_registry(|identities| {
-            identities.get_mut(&label(name)).unwrap().status = IdentityStatus::Revoked;
-            Ok(())
-        })
-        .await
+    vault.revoke_identity(&label(name)).await
 }
 
 pub async fn copy(store: &Arc<dyn ObjectStore>, from: &str, to: &str) {

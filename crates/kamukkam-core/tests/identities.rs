@@ -3,16 +3,16 @@
 mod common;
 
 use common::*;
-use kamukkam_core::*;
+use kamukkam_core::{secrecy::ExposeSecret, *};
 
 async fn with_vm() -> (Fixture, Vault) {
     let f = fixture().await;
     set(&f.vault, "myapp", "password", "one").await.unwrap();
     let vm_key = IdentityKey::generate();
-    let vm = open(&f.store, &vm_key);
-    add(&f.vault, "vm", entry(&vm_key, only(&["myapp", "late"])))
+    add(&f.vault, "vm", &vm_key, only(&["myapp", "late"]))
         .await
         .unwrap();
+    let vm = open(&f.store, &vm_key).await;
     (f, vm)
 }
 
@@ -57,7 +57,7 @@ async fn granting_access_needs_approval() {
     assert!(matches!(attempt, Err(Error::NewRecipients(_))));
 
     let vm = &f.vault.registry().await.unwrap().identities[&label("vm")];
-    let right = NewRecipients::Approve([vm.public_key.fingerprint()].into());
+    let right = NewRecipients::Approve([vm.identity().fingerprint()].into());
     f.vault
         .update_bundle(&bundle("myapp"), &right, |_| Ok(()))
         .await
@@ -82,7 +82,13 @@ async fn scope_is_respected() {
 
 #[tokio::test]
 async fn removed_identities_cannot_read_new_revisions() {
-    let (f, vm) = with_vm().await;
+    let f = fixture().await;
+    let vm_key = IdentityKey::generate();
+    set(&f.vault, "myapp", "password", "one").await.unwrap();
+    add(&f.vault, "vm", &vm_key, only(&["myapp"]))
+        .await
+        .unwrap();
+    let vm = open(&f.store, &vm_key).await;
     grant(&f.vault, "myapp").await;
     revoke(&f.vault, "vm").await.unwrap();
     set(&f.vault, "myapp", "password", "two").await.unwrap();
@@ -95,14 +101,20 @@ async fn removed_identities_cannot_read_new_revisions() {
         vm.registry().await,
         Err(Error::NotARecipient { .. })
     ));
-    // Old revisions stay readable. That is why removal calls for rotation.
-    vm.bundle_at(&bundle("myapp"), revision(2)).await.unwrap();
+    // Nor old ones, with this library. But the old files have not changed, and
+    // its key still opens them. That is why removal calls for rotation.
+    let old = vm.bundle_at(&bundle("myapp"), revision(2)).await;
+    assert!(matches!(old, Err(Error::NotARecipient { .. })));
+    let file = f.dir.path().join(PREFIX).join("bundles/myapp/00000002.age");
+    let saved = vm_key.to_secret_string();
+    let age_key: age::pq::Identity = saved.expose_secret().parse().unwrap();
+    assert!(age::decrypt(&age_key, &std::fs::read(file).unwrap()).is_ok());
 }
 
 #[tokio::test]
 async fn an_identity_removed_during_a_write_loses_access() {
     let (f, vm) = with_vm().await;
-    let other = open(&f.store, &f.key);
+    let other = open(&f.store, &f.key).await;
     let mut first = true;
     // `late` does not exist yet, so whoever removes `vm` cannot find it.
     let outcome = f
@@ -128,7 +140,7 @@ async fn an_identity_removed_during_a_write_loses_access() {
 async fn a_slow_writer_cannot_restore_a_removed_identity() {
     let (f, vm) = with_vm().await;
     grant(&f.vault, "myapp").await;
-    let other = open(&f.store, &f.key);
+    let other = open(&f.store, &f.key).await;
     let mut runs = 0;
     f.vault
         .update_bundle(&bundle("myapp"), &NewRecipients::Refuse, |secrets| {
@@ -154,12 +166,12 @@ async fn a_slow_writer_cannot_restore_a_removed_identity() {
 #[tokio::test]
 async fn an_identity_added_during_a_write_is_reported() {
     let f = fixture().await;
-    let other = open(&f.store, &f.key);
-    let new = entry(&IdentityKey::generate(), Scope::All);
+    let other = open(&f.store, &f.key).await;
+    let new = IdentityKey::generate();
     let outcome = f
         .vault
         .update_bundle(&bundle("myapp"), &NewRecipients::Refuse, |secrets| {
-            meanwhile(async { drop(add(&other, "late", new.clone()).await.unwrap()) });
+            meanwhile(async { drop(add(&other, "late", &new, Scope::All).await.unwrap()) });
             secrets.insert(key("token"), value("x"));
             Ok(())
         })
@@ -170,35 +182,116 @@ async fn an_identity_added_during_a_write_is_reported() {
 
 #[tokio::test]
 async fn registry_rules() {
-    let (f, vm) = with_vm().await;
+    let (f, _) = with_vm().await;
     let refused = |result: Result<Registry>| {
         assert!(
             matches!(result, Err(Error::InvalidRegistryChange(_))),
             "{result:?}"
         );
     };
-    // The last identity with full scope must stay.
+    let new = IdentityKey::generate();
     refused(revoke(&f.vault, "dev").await);
-    // A public key belongs to one identity.
-    refused(add(&f.vault, "copy", entry(&f.key, Scope::All)).await);
-    // Labels are not reused, deleted or revived.
-    refused(add(&f.vault, "vm", entry(&IdentityKey::generate(), Scope::All)).await);
-    refused(
-        f.vault
-            .update_registry(|identities| {
-                identities.remove(&label("vm"));
-                Ok(())
-            })
-            .await,
+    refused(add(&f.vault, "copy", &f.key, Scope::All).await);
+    refused(add(&f.vault, "vm", &new, Scope::All).await);
+    assert!(matches!(
+        revoke(&f.vault, "nobody").await,
+        Err(Error::IdentityNotFound(_))
+    ));
+
+    let before = revoke(&f.vault, "vm").await.unwrap().revision;
+    assert_eq!(revoke(&f.vault, "vm").await.unwrap().revision, before);
+    // Not even with new keys: a label always means the same identity.
+    refused(add(&f.vault, "vm", &new, only(&["myapp"])).await);
+}
+
+#[tokio::test]
+async fn scope_can_be_widened_but_not_beyond_your_own() {
+    let (f, vm) = with_vm().await;
+    let registry = f.vault.registry().await.unwrap();
+    let vm_keys = registry.identities[&label("vm")].identity();
+    let registry = f
+        .vault
+        .add_identity(&label("vm"), &vm_keys, &only(&["extra"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.identities[&label("vm")].scope,
+        only(&["myapp", "late", "extra"])
     );
+
+    let new = IdentityKey::generate();
+    assert!(add(&vm, "vm2", &new, only(&["myapp"])).await.is_ok());
+    for scope in [Scope::All, only(&["myapp", "private"])] {
+        assert!(matches!(
+            add(&vm, "vm3", &IdentityKey::generate(), scope).await,
+            Err(Error::InvalidRegistryChange(_))
+        ));
+    }
+    assert!(matches!(
+        revoke(&vm, "dev").await,
+        Err(Error::InvalidRegistryChange(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_new_machine_needs_the_right_code() {
+    let (f, _) = with_vm().await;
+    let key = IdentityKey::generate();
+    add(&f.vault, "vm2", &key, Scope::All).await.unwrap();
+    let code = f.vault.anchor().unwrap().to_string();
+
+    let machine = || {
+        let witness = std::sync::Arc::new(MemoryWitness::default());
+        untrusting(&f.store, &key, witness)
+    };
+    let new = machine();
+    assert!(matches!(new.registry().await, Err(Error::NotTrusted)));
+    assert!(matches!(
+        new.bundle(&bundle("myapp")).await,
+        Err(Error::NotARecipient { .. } | Error::NotTrusted)
+    ));
+    assert!(matches!(new.anchor(), Err(Error::NotTrusted)));
+
+    let last = if code.ends_with('0') { "1" } else { "0" };
+    let wrong = format!("{}{last}", &code[..code.len() - 1]);
+    assert!(matches!(
+        new.trust(&wrong.parse().unwrap()).await,
+        Err(Error::AnchorMismatch)
+    ));
+    // A failed attempt must leave nothing behind.
+    assert!(matches!(new.registry().await, Err(Error::NotTrusted)));
+
+    // The code still works after others have changed the registry.
+    add(&f.vault, "vm3", &IdentityKey::generate(), Scope::All)
+        .await
+        .unwrap();
+    let registry = new.trust(&code.parse().unwrap()).await.unwrap();
+    assert_eq!(registry.identities.len(), 4);
+    new.registry().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_writes_a_new_revision_for_the_current_recipients() {
+    let (f, vm) = with_vm().await;
+    grant(&f.vault, "myapp").await;
+    set(&f.vault, "myapp", "password", "three").await.unwrap();
     revoke(&f.vault, "vm").await.unwrap();
-    refused(
+
+    let outcome = f
+        .vault
+        .rollback_bundle(&bundle("myapp"), revision(2), &NewRecipients::Refuse)
+        .await
+        .unwrap();
+    assert_eq!(outcome.revision, revision(4));
+    let latest = f.vault.bundle(&bundle("myapp")).await.unwrap().unwrap();
+    assert_eq!(latest.secrets[&key("password")], value("one"));
+    assert_eq!(latest.restored_from, Some(revision(2)));
+    assert!(vm.bundle(&bundle("myapp")).await.is_err());
+
+    assert!(matches!(
         f.vault
-            .update_registry(|identities| {
-                identities.get_mut(&label("vm")).unwrap().status = IdentityStatus::Active;
-                Ok(())
-            })
+            .rollback_bundle(&bundle("nothing"), revision(1), &NewRecipients::Refuse)
             .await,
-    );
-    assert!(vm.registry().await.is_err());
+        Err(Error::BundleNotFound(_))
+    ));
 }

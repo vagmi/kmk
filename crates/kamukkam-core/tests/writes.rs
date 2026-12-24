@@ -100,7 +100,7 @@ async fn concurrent_writers_lose_no_updates() {
     let mut tasks = tokio::task::JoinSet::new();
     for writer in 0..WRITERS {
         // Separate vaults, as if each writer were on its own machine.
-        let vault = open(&f.store, &f.key);
+        let vault = open(&f.store, &f.key).await;
         tasks.spawn(async move {
             for update in 0..UPDATES {
                 vault
@@ -138,10 +138,16 @@ async fn concurrent_registry_changes_are_all_kept() {
     let f = fixture().await;
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..8 {
-        let vault = open(&f.store, &f.key);
+        let vault = open(&f.store, &f.key).await;
         tasks.spawn(async move {
-            let new = entry(&IdentityKey::generate(), only(&["myapp"]));
-            add(&vault, &format!("vm-{n}"), new).await.unwrap();
+            add(
+                &vault,
+                &format!("vm-{n}"),
+                &IdentityKey::generate(),
+                only(&["myapp"]),
+            )
+            .await
+            .unwrap();
         });
     }
     while let Some(result) = tasks.join_next().await {
@@ -159,7 +165,7 @@ async fn readers_sharing_a_witness_never_see_a_false_rollback() {
     let witness = std::sync::Arc::new(MemoryWitness::default());
     let mut readers = tokio::task::JoinSet::new();
     for _ in 0..6 {
-        let vault = open_with(&f.store, &f.key, witness.clone());
+        let vault = open_with(&f.store, &f.key, witness.clone()).await;
         readers.spawn(async move {
             for _ in 0..40 {
                 vault.bundle(&bundle("myapp")).await.unwrap().unwrap();

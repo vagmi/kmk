@@ -57,6 +57,11 @@ impl RevisionLog {
         self.directory(stream).join(revision.file_name())
     }
 
+    /// What this machine last accepted.
+    pub fn seen(&self, stream: &Stream) -> Result<Option<Seen>> {
+        self.witness.get(stream)
+    }
+
     /// The newest revision, refusing a store that has gone backwards.
     pub async fn latest(&self, stream: &Stream) -> Result<Option<Revision>> {
         // Read before listing. A concurrent reader may record a newer revision

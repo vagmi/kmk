@@ -17,7 +17,7 @@ async fn two_revisions() -> Fixture {
 
 /// Checks a vault that has seen the store before, and one that has not.
 async fn assert_misplaced(f: &Fixture, name: &str) {
-    for vault in [&f.vault, &open(&f.store, &f.key)] {
+    for vault in [&f.vault, &open(&f.store, &f.key).await] {
         let error = vault.bundle(&bundle(name)).await.unwrap_err();
         assert!(matches!(error, Error::Misplaced { .. }), "{error}");
     }
@@ -102,17 +102,20 @@ async fn deleting_the_newest_revision_is_noticed() {
 async fn a_rollback_is_noticed_by_a_later_process() {
     let f = two_revisions().await;
     let dir = tempfile::tempdir().unwrap();
-    let reopen = || {
+    let reopen = async || {
         let witness = Arc::new(FileWitness::new(dir.path().join("seen.json")));
-        open_with(&f.store, &f.key, witness)
+        open_with(&f.store, &f.key, witness).await
     };
-    assert_eq!(get(&reopen(), "myapp", "password").await.unwrap(), "two");
+    assert_eq!(
+        get(&reopen().await, "myapp", "password").await.unwrap(),
+        "two"
+    );
     f.store
         .delete(&path("bundles/myapp/00000002.age"))
         .await
         .unwrap();
     assert!(matches!(
-        reopen().bundle(&bundle("myapp")).await,
+        reopen().await.bundle(&bundle("myapp")).await,
         Err(Error::WentBackwards { .. })
     ));
 }
@@ -122,10 +125,10 @@ async fn a_replaced_revision_is_noticed() {
     let f = two_revisions().await;
     // A valid payload with the right path, but not the one already seen.
     let forged = fixture().await;
-    let vault = open(&forged.store, &f.key);
-    add(&forged.vault, "dev2", entry(&f.key, Scope::All))
+    add(&forged.vault, "dev2", &f.key, Scope::All)
         .await
         .unwrap();
+    let vault = open(&forged.store, &f.key).await;
     set(&vault, "myapp", "password", "evil").await.unwrap();
     set(&vault, "myapp", "password", "evil2").await.unwrap();
     let name = path("bundles/myapp/00000002.age");
