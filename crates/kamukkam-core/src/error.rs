@@ -1,0 +1,100 @@
+use crate::{BundleName, KeyName, Label, Revision, Stream};
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("invalid {kind} name {value:?}: expected {expected}")]
+    InvalidName {
+        kind: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+    #[error("invalid revision {0}")]
+    InvalidRevision(String),
+    #[error("{0} has no revisions left")]
+    RevisionsExhausted(Stream),
+    #[error("a secret must be between 1 and {max} bytes, got {actual}", max = crate::MAX_SECRET_BYTES)]
+    SecretSize { actual: usize },
+    #[error("invalid key: {0}")]
+    InvalidKey(&'static str),
+
+    #[error("the store has no registry; it has not been initialised")]
+    NotInitialised,
+    #[error("the store already has a registry")]
+    AlreadyInitialised,
+    #[error("the store does not support create-if-absent, which kamukkam requires")]
+    CreateIfAbsentUnsupported,
+    #[error("bundle {0} does not exist")]
+    BundleNotFound(BundleName),
+    #[error("bundle {bundle} has no key {key}")]
+    KeyNotFound { bundle: BundleName, key: KeyName },
+
+    #[error("this identity is not active in the registry")]
+    NotActive,
+    #[error("bundle {0} is outside this identity's scope")]
+    OutOfScope(BundleName),
+    #[error("this identity cannot decrypt {stream} revision {revision}")]
+    NotARecipient { stream: Stream, revision: Revision },
+    #[error("this write would give new identities access: {}", join(.0))]
+    NewRecipients(Vec<Label>),
+    #[error("invalid registry change: {0}")]
+    InvalidRegistryChange(String),
+
+    /// The store offers something older than this machine has already seen.
+    #[error("{stream} went backwards: revision {seen} was seen before, but the store now has {}",
+        found.map_or("none".to_owned(), |r| r.to_string()))]
+    WentBackwards {
+        stream: Stream,
+        seen: Revision,
+        found: Option<Revision>,
+    },
+    /// A revision this machine has already seen now has different content.
+    #[error("{stream} revision {revision} has changed since it was last seen")]
+    ContentChanged { stream: Stream, revision: Revision },
+    /// The decrypted payload belongs at a different path.
+    #[error("{stream} revision {revision} contains a different object: {found}")]
+    Misplaced {
+        stream: Stream,
+        revision: Revision,
+        found: String,
+    },
+    #[error("{stream} revision {revision} uses unsupported format {format}")]
+    UnsupportedFormat {
+        stream: Stream,
+        revision: Revision,
+        format: u32,
+    },
+    #[error("{stream} revision {revision} is not valid: {reason}")]
+    Corrupt {
+        stream: Stream,
+        revision: Revision,
+        reason: String,
+    },
+    #[error("object is too large: {actual} bytes, the limit is {max}")]
+    TooLarge { actual: u64, max: u64 },
+
+    #[error("gave up on {stream} after {attempts} attempts because of concurrent writes")]
+    TooManyConflicts { stream: Stream, attempts: u32 },
+    /// The change was saved, but checking for removed identities did not finish.
+    #[error(
+        "saved as revision {revision}, but could not confirm that its recipients are current: {source}"
+    )]
+    RecipientsUnconfirmed {
+        revision: Revision,
+        source: Box<Error>,
+    },
+
+    #[error("encryption failed: {0}")]
+    Encrypt(#[from] age::EncryptError),
+    #[error("object store: {0}")]
+    Store(#[from] object_store::Error),
+    #[error("local record of seen revisions: {0}")]
+    Witness(#[from] std::io::Error),
+}
+
+fn join(labels: &[Label]) -> String {
+    let labels: Vec<&str> = labels.iter().map(Label::as_str).collect();
+    labels.join(", ")
+}

@@ -1,0 +1,16 @@
+[package]
+name = "kamukkam-cli"
+description = "Command line interface for kamukkam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kamukkam"
+path = "src/main.rs"
+
+[dependencies]
+kamukkam-core.workspace = true
+
+[lints]
+workspace = true

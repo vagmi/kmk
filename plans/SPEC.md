@@ -1,0 +1,542 @@
+# kamukkam specification
+
+**Status:** Draft
+**Language:** Rust (single binary)
+**Runs on:** Linux hosts with rootless Podman and systemd Quadlets; developer machines on macOS and Linux
+**First target:** GCS and GCE, followed by S3 and EC2
+
+## 1. Overview
+
+`kamukkam` (Tamil: கமுக்கம், secrecy) is a secrets manager with no server. Secrets are grouped into per-application bundles, encrypted with `age`, and stored in an object store. Each developer and VM has its own key. A CLI manages the secrets and makes them available to Podman containers.
+
+### Goals
+
+1. **No server to run.** The only shared infrastructure is a bucket.
+2. **kamukkam never writes plaintext secrets to disk or to the object store.** Section 8.5 covers what Podman does with a secret after receiving it.
+3. **Private keys never leave the machine that generated them.**
+4. **Immutable history.** Every change is a new revision, and nothing is overwritten.
+5. **Safe concurrent writes** without a lock service.
+6. **Containers can start while the object store is unreachable**, using an encrypted local cache.
+7. **Native Quadlet syntax.** Applications use ordinary `Secret=` lines.
+
+### Non-goals for v1
+
+- Roles or administrators (section 5)
+- Signed revisions (section 9.3)
+- Keeping Podman's own copies of secrets off disk
+- Dynamic or short-lived credentials
+- Hiding bundle names, revision counts, object sizes or timestamps from someone who can list the bucket
+
+## 2. Concepts
+
+| Term | Meaning |
+|---|---|
+| **Identity** | A keypair belonging to one developer, VM or recovery key, known by a label |
+| **Bundle** | A named set of key/value secrets, usually one per application |
+| **Scope** | The bundles an identity can decrypt: a list of names, or `*` for all |
+| **Registry** | The encrypted list of identities and their scopes |
+| **Revision** | One immutable, numbered version of a bundle or the registry |
+
+## 3. Cryptography
+
+- **Library:** the `age` crate, 0.13 or later, using its native post-quantum hybrid keys (`mlkem768x25519`).
+- **Public key:** `age1pq1...`, about 1,960 characters. Commands accept it from a file or stdin, not as an argument.
+- **Private key:** `AGE-SECRET-KEY-PQ-1...`
+- **Fingerprint:** SHA-256 of the public key string. People compare fingerprints when onboarding.
+- **Multiple recipients:** each object is encrypted to several public keys, and any one of the matching private keys can decrypt it.
+
+Every stored object is a standard age file. If kamukkam is unavailable, any age implementation that supports these keys can decrypt it. This has been checked with the Go `age` tool, version 1.4.0.
+
+Plaintext and key material are held in zeroizing buffers where the libraries allow it. This is best effort, because parsers and allocators may make copies.
+
+## 4. Storage
+
+### 4.1 Layout
+
+```text
+<prefix>/
+├── registry/
+│   ├── 00000001.age
+│   └── 00000002.age
+└── bundles/
+    └── myapp/
+        ├── 00000041.age
+        └── 00000042.age      <- the highest number is current
+```
+
+Bucket versioning is not required. The backend must provide:
+
+- atomic create-if-absent (`PutMode::Create` in `object_store`)
+- strongly consistent listing and reads after a write
+
+`file://` stores are supported for development and tests.
+
+### 4.2 Names
+
+| Name | Pattern |
+|---|---|
+| Bundle | `[a-z0-9][a-z0-9_-]{0,62}` |
+| Key | `[A-Za-z0-9_][A-Za-z0-9_-]{0,62}` |
+| Identity label | `[a-z0-9][a-z0-9_-]{0,62}` |
+
+Dots and slashes are not allowed. This keeps `myapp/db_password` and its Podman name, `myapp.db_password`, unambiguous. It also makes names safe to embed in the shell command described in section 8.2.
+
+### 4.3 Bundle payload
+
+This JSON exists only in memory, before encryption or after decryption:
+
+```json
+{
+  "format": 1,
+  "kind": "bundle",
+  "bundle": "myapp",
+  "revision": 42,
+  "updated_at": "2026-12-24T12:00:00Z",
+  "updated_by": "dev-laptop",
+  "restored_from": null,
+  "recipients": [
+    { "label": "dev-laptop", "fingerprint": "sha256:..." },
+    { "label": "vm-prod-01", "fingerprint": "sha256:..." }
+  ],
+  "secrets": {
+    "db_password": { "encoding": "utf8", "value": "example-value" },
+    "keystore": { "encoding": "base64", "value": "AAEC..." }
+  }
+}
+```
+
+- `recipients` records who this revision was encrypted to, so drift from the registry can be detected.
+- `updated_by` is informational and is not authenticated.
+- Decoded values must be between 1 and 511,999 bytes, which is Podman's limit.
+
+### 4.4 Registry payload
+
+```json
+{
+  "format": 1,
+  "kind": "registry",
+  "revision": 2,
+  "updated_at": "2026-12-24T12:00:00Z",
+  "updated_by": "dev-laptop",
+  "identities": {
+    "dev-laptop": {
+      "public_key": "age1pq1...",
+      "scope": "*",
+      "status": "active",
+      "added_by": "dev-laptop",
+      "added_at": "2026-12-24T11:00:00Z"
+    },
+    "vm-prod-01": {
+      "public_key": "age1pq1...",
+      "scope": ["myapp"],
+      "status": "active",
+      "added_by": "dev-laptop",
+      "added_at": "2026-12-24T12:00:00Z"
+    }
+  }
+}
+```
+
+The registry is encrypted to every active identity, so all of them can see every label, public key and scope. The recipients of a bundle are the active identities whose scope includes it.
+
+Labels are never reused. A revoked identity stays in the registry with the status `revoked`, and cannot be reactivated. Every public key belongs to one identity, and at least one active identity must have scope `*`.
+
+Unknown fields are rejected when reading a bundle or the registry. Any change to their fields needs a new `format` number.
+
+### 4.5 Reading
+
+1. List the revisions and select the highest.
+2. Reject it if it is lower than the highest revision this machine has seen, or if a known revision has different content.
+3. Download and decrypt it.
+4. Reject it if `format` is unsupported, or if `kind`, `bundle` or `revision` does not match the object's path.
+5. Record the revision and the ciphertext hash locally.
+
+Step 4 prevents an old revision, or another bundle, from being copied to a new path and accepted.
+
+### 4.6 Writing
+
+1. Read the current bundle at revision N, **then** the current registry.
+2. Apply the change and work out the recipients from the registry.
+3. Create revision N+1 only if it does not exist. If the result is unclear, read the revision back: identical bytes mean this write succeeded.
+4. If someone else created it, start again from step 1, with a bounded number of retries and random backoff.
+5. Read the registry again. If an identity was removed during the write, re-encrypt the bundle without it. If one was added, report it.
+
+The revision path acts as the sentinel: only one writer can create N+1. A crashed writer leaves no lock behind.
+
+The order in step 1 matters. It ensures a writer cannot combine a newly re-encrypted bundle with an older registry and restore a removed recipient.
+
+If step 2 would **add** a recipient who was not on revision N, `secret set`, `secret delete` and `secret rollback` show the new recipient and ask for confirmation. Non-interactive use requires `--allow-new-recipients`. This exposes unexpected registry changes and unfinished onboarding.
+
+### 4.7 Operations across several objects
+
+Object stores have no transactions across objects. `identity add` and `identity remove` write the registry first, then re-encrypt each affected bundle. Both can be rerun safely after an interruption. `kamukkam status` reports every readable bundle whose recipients do not match the registry, and `secret reencrypt` repairs them.
+
+## 5. Identities and delegated onboarding
+
+All identities are peers. There are no administrators or roles, and identities differ only in scope. Any identity with bucket write access can onboard another.
+
+The CLI refuses to grant a scope wider than the caller's own. Section 9.2 describes the limits of that check.
+
+### 5.1 First developer
+
+```bash
+kamukkam init --store gs://example-secrets/prod --label dev-laptop
+```
+
+1. Refuse to continue if a registry already exists at that location.
+2. Generate a keypair, saving the private key with mode `0600`.
+3. Create registry revision 1 with this identity and scope `*`.
+4. Try to create revision 1 again and require the store to reject it. This confirms that create-if-absent works, without leaving a test object behind.
+5. Save the local configuration and recommend adding a recovery key.
+
+### 5.2 Recovery key
+
+A recovery key is an ordinary identity with scope `*` whose private key is stored offline:
+
+```bash
+kamukkam identity keygen --label recovery --output recovery.key
+kamukkam identity add --label recovery --pubkey-file recovery.key.pub --scope '*'
+```
+
+Without a recovery key, losing every identity that can read a bundle means losing that bundle permanently.
+
+### 5.3 Adding a VM or developer
+
+On the new machine:
+
+```bash
+kamukkam identity keygen --label vm-prod-01 --store gs://example-secrets/prod
+```
+
+This saves the private key and configuration, writes the public key to a file, and prints its fingerprint. It does not contact the store.
+
+On a machine that is already onboarded:
+
+```bash
+kamukkam identity add --label vm-prod-01 --pubkey-file vm-prod-01.pub --scope myapp
+```
+
+This shows the fingerprint, which should be compared with the one on the new machine. After confirmation it updates the registry and re-encrypts the bundles in scope. The new identity can read those bundles from the new revisions onwards, but not earlier ones.
+
+Bucket access is granted separately, through the cloud provider.
+
+### 5.4 Removing an identity
+
+```bash
+kamukkam identity remove --label vm-prod-01
+```
+
+This marks the identity as revoked, then re-encrypts the registry and each bundle that included it. The command:
+
+- refuses to remove the caller, or the last active identity with scope `*`
+- lists affected bundles that the caller cannot read, which another peer must re-encrypt
+- lists every secret the removed identity could read and recommends rotating it
+- reminds the user to remove the identity's bucket access
+
+Removal cannot take back what an identity has already read. Until its bucket access is removed, it can also still download and decrypt old revisions.
+
+## 6. Bucket permissions
+
+The object store decides who can write. Because revisions are never overwritten, developers do not need permission to overwrite or delete.
+
+| | GCS | S3 |
+|---|---|---|
+| **VM** | `roles/storage.objectViewer` | `s3:GetObject`, `s3:ListBucket` |
+| **Developer** | `roles/storage.objectViewer` and `roles/storage.objectCreator` | VM permissions, plus `s3:PutObject` only when `s3:if-none-match` is present |
+| **Pruning** | A separate identity that can delete | A separate identity that can delete |
+
+- VMs use the attached GCE service account or EC2 instance role, so no cloud credentials are stored on them.
+- **VMs must be read-only.** The security model depends on it (section 9).
+- Buckets should block public access. GCS buckets should use uniform bucket-level access.
+
+## 7. Command line
+
+### Setup
+
+| Command | Purpose |
+|---|---|
+| `kamukkam init --store <url> --label <name>` | Create a new store and its first identity |
+| `kamukkam status` | Check the store, local identity, cache and recipient drift |
+
+### Identities
+
+| Command | Purpose |
+|---|---|
+| `identity keygen --label <name> [--store <url>] [--output <file>]` | Generate a keypair offline |
+| `identity show` | Print the local public key and fingerprint |
+| `identity list` | List identities, scopes and status |
+| `identity add --label <name> --pubkey-file <file\|-> --scope <a,b\|*>` | Onboard an identity |
+| `identity remove --label <name>` | Revoke an identity |
+
+### Secrets
+
+| Command | Purpose |
+|---|---|
+| `secret set <bundle>/<key> [--stdin \| --file <path>]` | Create or update a value, prompting without echo by default |
+| `secret get <bundle>/<key>` | Write the exact value to stdout |
+| `secret delete <bundle>/<key>` | Remove a key in a new revision |
+| `secret list [bundle]` | List the readable bundles and their keys |
+| `secret versions <bundle>` | List revisions, with author where readable |
+| `secret rollback <bundle> --to <revision>` | Restore earlier contents as a new revision |
+| `secret reencrypt <bundle> \| --all` | Re-encrypt to the recipients in the registry |
+
+- `set` does not accept a value as an argument, because arguments leak into shell history and process listings.
+- `--stdin` and `--file` preserve bytes exactly, including any trailing newline.
+- `set` creates the bundle if needed, provided the caller's scope includes it.
+- `delete` does not erase the value from earlier revisions.
+
+**Rollback** decrypts the chosen revision, re-encrypts its contents to the **current** recipients, and writes the result as the next revision. For example, rolling back from 42 to 40 creates 43. The caller must have been a recipient of the chosen revision. The command warns that credentials rotated since then will return to their old values.
+
+### Hosts
+
+| Command | Purpose |
+|---|---|
+| `podman sync` | Refresh the cache and Podman's secret registrations |
+| `podman lookup <bundle>/<key>` | Return one value to Podman |
+| `podman list`, `podman store`, `podman delete` | Complete Podman's driver interface (section 8.2) |
+
+## 8. Podman integration
+
+### 8.1 How Podman's shell driver behaves
+
+- Podman keeps its own database of secret names. A secret must be registered before a container can use it.
+- Podman passes the driver a randomly generated `SECRET_ID`, not the secret's name.
+- Secret names cannot contain `/`, `,` or `=`.
+- Driver options are saved with each secret when it is registered. Later changes to `containers.conf` do not affect existing secrets.
+- Podman holds its secrets lock while a lookup runs.
+
+### 8.2 Registration
+
+`kamukkam podman sync` registers each key in the host's scope with its own lookup command. It is equivalent to:
+
+```bash
+printf 'managed-by-kamukkam' | podman secret create \
+  --driver shell \
+  --driver-opts list='/usr/local/bin/kamukkam podman list' \
+  --driver-opts lookup='/usr/local/bin/kamukkam podman lookup myapp/db_password' \
+  --driver-opts store='/usr/local/bin/kamukkam podman store' \
+  --driver-opts delete='/usr/local/bin/kamukkam podman delete' \
+  --label io.kamukkam.managed=true \
+  myapp.db_password -
+```
+
+Podman stores only the name and commands. The payload is a placeholder.
+
+- `podman store` reads and discards its input, then succeeds.
+- `podman delete` succeeds without changing anything in the object store.
+- `podman list` prints nothing and succeeds. Podman lists secrets from its own database.
+
+`podman sync` is safe to rerun. It adds missing registrations, replaces outdated ones, and removes managed registrations whose keys no longer exist. It only changes secrets carrying the kamukkam label, and reports an error if an unmanaged secret has the same name.
+
+Changing a value does not require a new registration. Adding a key does.
+
+### 8.3 Lookup
+
+`podman lookup` writes only the raw value to stdout, and errors to stderr. Because Podman holds a lock while it runs, the command:
+
+- must never call Podman, which would deadlock
+- must finish quickly, with a default limit of 5 seconds on object store access
+
+It uses the current revision from the store. If the store cannot be reached, it uses the encrypted cache and prints a warning. After a failed connection, further lookups go straight to the cache for 30 seconds. Each lookup is a separate process, so this state is kept in the cache directory. A container with many secrets then does not wait for each one.
+
+Permission errors, failed validation and missing keys are errors, and do not fall back to the cache.
+
+Lookups do not only happen when a container starts. For `type=env` secrets, Podman also runs one for every `podman exec` and every health check. This has two effects:
+
+- A container with frequent health checks makes frequent object store requests. Such containers should prefer `type=mount`.
+- After a rotation, `podman exec` sees the new value while the application still has the old one. It cannot be used to check whether an application has picked up a rotation.
+
+### 8.4 Quadlet
+
+```ini
+# ~/.config/containers/systemd/myapp.container
+[Unit]
+Description=My application
+Wants=kamukkam-sync.service
+After=kamukkam-sync.service
+
+[Container]
+Image=ghcr.io/example/myapp:latest
+Secret=myapp.db_password,type=env,target=DB_PASSWORD
+Secret=myapp.tls_key,type=mount,target=/run/secrets/tls.key,mode=0400
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+```ini
+# ~/.config/systemd/user/kamukkam-sync.service
+[Unit]
+Description=Synchronise kamukkam secrets
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kamukkam podman sync
+```
+
+```ini
+# ~/.config/systemd/user/kamukkam-sync.timer
+[Unit]
+Description=Synchronise kamukkam secrets periodically
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+The user needs lingering enabled (`loginctl enable-linger`) for services to start at boot.
+
+Quadlet creates a new container each time the service starts. To use a rotated secret, restart the service. kamukkam does not restart services itself.
+
+### 8.5 Plaintext held by Podman
+
+Podman stores the secrets it gives to containers unencrypted on the host. For rootless Podman the default location is `~/.local/share/containers/storage/overlay-containers/<id>/userdata/`:
+
+| Type | Location | Visible in the container |
+|---|---|---|
+| `type=env` | `config.json` | In the process environment |
+| `type=mount` | `secrets/<name>` | As the mounted file |
+
+These files remain until the container is removed. With Quadlet that happens on a normal stop. After a crash or power loss they remain until the service next starts.
+
+This is how Podman secrets work, and v1 accepts it. kamukkam's responsibility ends when it hands a secret to Podman. It assumes that only privileged people can use the account that runs the containers, and relies on Podman for isolation, not for protecting secrets from that account. Hosts should use encrypted disks, which GCE provides by default. EBS encryption should be enabled on EC2.
+
+### 8.6 Cache
+
+The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, plus the highest revision and hash seen for each. It never contains plaintext. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
+
+A removed host can still decrypt what is in its cache.
+
+## 9. Security model
+
+### 9.1 What is protected
+
+| Attacker has | Outcome |
+|---|---|
+| Bucket read access | Sees names, sizes and timestamps, but no secret values |
+| Bucket write access, but no identity key | Cannot read secrets. Reusing old or unrelated objects is detected. Can forge an object only with the recipients' public keys |
+| A leaked developer cloud credential | As above. Cannot overwrite or delete history |
+| Bucket delete access | Can destroy data. Hosts that have seen a newer revision refuse an older one |
+| A compromised VM | Can read the secrets in that VM's scope and the registry. Cannot change the store |
+| A stolen developer key and bucket write access | Can read and change everything in that developer's scope |
+
+### 9.2 Known limits
+
+- **Writers are trusted.** An identity with bucket write access could bypass the CLI and widen its own scope in the registry. Another peer's next re-encryption could then grant it access. The confirmation in section 4.6 makes this visible for ordinary writes, but `identity` commands and `secret reencrypt` follow the registry. Read-only VMs keep this risk to developers.
+- **Authorship is not proven.** Encryption does not show who wrote an object.
+- **New hosts have no history.** A host reading the store for the first time cannot tell that newer revisions were deleted.
+- **Old revisions remain readable** to their original recipients, so removing an identity must be followed by rotating secrets.
+- **Public keys should not be published.** They are not secret by design, but someone with bucket write access needs them to forge an object.
+
+### 9.3 Signatures
+
+Signatures are left out of v1. They would stop someone who has bucket write access and the public keys, but no identity, from forging an object. They would not stop a stolen peer identity, since every peer could sign.
+
+They could be added later as separate objects beside each revision, leaving the age files unchanged. Existing hosts would need a trusted registry revision as a starting point.
+
+## 10. Configuration
+
+```toml
+# ~/.config/kamukkam/config.toml
+store = "gs://example-secrets/prod"
+label = "vm-prod-01"
+identity_file = "~/.config/kamukkam/identity.key"
+
+[podman]
+lookup_timeout = "5s"
+failure_backoff = "30s"
+```
+
+- `KAMUKKAM_STORE`, `KAMUKKAM_IDENTITY_FILE` and `KAMUKKAM_CONFIG` override the file.
+- Store URLs can be `gs://`, `s3://` or `file://`.
+- Cloud credentials are never stored in this file.
+- On GCS, developers use Application Default Credentials and VMs use their attached service account. `object_store` supports both.
+- On S3, credentials come from the standard AWS chain: environment variables, local profiles (`AWS_PROFILE`), SSO and instance roles. `object_store` does not read AWS profiles itself, so the `aws-config` crate resolves credentials and passes them in through `AmazonS3Builder::with_credentials`.
+- kamukkam refuses to use a private key file that other users can read.
+
+## 11. Implementation
+
+| Area | Choice |
+|---|---|
+| Encryption | `age` 0.13, with legacy key types disabled if the post-quantum API allows it |
+| Storage | `object_store` 0.14 with the `gcp` and `aws` features |
+| AWS credentials | `aws-config`, adapted to `object_store`'s credential provider |
+| CLI | `clap` |
+| Async runtime | `tokio` |
+| Serialisation | `serde`, `serde_json`, `toml` |
+| Secret memory | `secrecy`, `zeroize` |
+
+The repository is a Cargo workspace:
+
+| Crate | Contents |
+|---|---|
+| `kamukkam-core` | Library: encryption, payloads, revisions, conflict handling and validation. It has no user interface and does not read configuration |
+| `kamukkam-cli` | The `kamukkam` command |
+
+Further command line tools can be added as crates that use the core library.
+
+## 12. Milestones
+
+### M0: Podman spike (done, 2026-12-24)
+
+Tested with a stub lookup script on a GCE VM running Debian 13, Podman 5.4.2 and systemd 257:
+
+- [x] Per-secret driver options are saved and used for lookup
+- [x] `type=env` and `type=mount` both work from a rootless Quadlet
+- [x] A changed value is picked up after a service restart, without registering again
+- [x] `podman secret create --replace` and `podman secret rm` work with the no-op commands
+- [x] The container starts after a clean reboot, and after a crash with the object store blocked, using the cache
+- [x] A normal stop removes Podman's plaintext files. After a crash they remain until the service starts
+- [x] The VM can read the bucket through its service account, and its writes and deletes are refused
+- [x] GCS refuses to create an object that already exists
+
+Not covered: Podman versions other than 5.4.2, and booting with no network at all. The offline test blocked HTTP and HTTPS for the user, but the network itself was up.
+
+Rootless hosts need `dbus-user-session` installed before the user's systemd session starts. Without it, `podman exec` failed until the VM was rebooted.
+
+### M1: Core (done, 2026-12-24)
+
+Payloads, encryption, revisions, conflict handling and validation, tested against a `file://` store.
+
+**Done when:** concurrent writers lose no updates, and copied, renamed or rolled-back objects are rejected.
+
+### M2: Secrets on GCS
+
+`init`, `status` and all `secret` commands, using GCS.
+
+**Done when:** a developer can manage secrets with only the permissions in section 6.
+
+### M3: Identities
+
+`identity` commands, re-encryption, drift reporting and recovery keys.
+
+**Done when:** a removed identity cannot decrypt new revisions, an interrupted add or remove can be completed by rerunning it, and the recovery key can restore access.
+
+### M4: Hosts
+
+`podman` commands, cache and systemd units.
+
+**Done when:** a Quadlet service on GCE uses its secrets, picks up a rotation on restart, and survives a reboot with no network. The minimum supported Podman version is also documented.
+
+### M5: AWS
+
+S3 and EC2, including the create-only bucket policy, local AWS profiles and instance roles.
+
+**Done when:** the M2 to M4 checks pass on AWS.
+
+### Later
+
+- Keeping Podman's plaintext on tmpfs
+- Protecting private keys with `systemd-creds` or an OS keyring
+- `prune` for old revisions
+- Signed revisions
+
+## 13. Open questions
+
+1. Should the cache have a maximum age, after which a host refuses to use it? v1 has no limit, which favours availability.
