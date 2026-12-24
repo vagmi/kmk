@@ -60,7 +60,7 @@ jobs:
           file dist/kmk
           file dist/kmk | grep -qE 'static(ally|-pie) linked'
           docker run --rm -v "$PWD/dist:/dist:ro" busybox /dist/kmk --version
-      - run: tar -czf kmk-linux-${{ matrix.arch }}.tar.gz -C dist kmk
+      - run: tar -czf kmk-linux-${{ matrix.arch }}.tar.gz LICENSE -C dist kmk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kmk-linux-${{ matrix.arch }}
@@ -132,7 +132,7 @@ jobs:
         run: |
           packaging/macos/sign.sh dist/kmk "${SIGN_IDENTITY:--}"
           dist/kmk --version
-      - run: tar -czf kmk-macos-arm64.tar.gz -C dist kmk
+      - run: tar -czf kmk-macos-arm64.tar.gz LICENSE -C dist kmk
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kmk-macos-arm64

@@ -381,3 +381,7 @@ If you do not have the project either, you also need the store's address and a t
 You can work offline. `kmk env exec` and the shell hook use the last values this machine saw, which are kept encrypted, and tell you when they do. Other commands need to reach the bucket.
 
 For how it works and what it protects against, see the [specification](plans/SPEC.md).
+
+## License
+
+Copyright 2026 Vagmi Mudumbai. Licensed under the [Apache License 2.0](LICENSE).

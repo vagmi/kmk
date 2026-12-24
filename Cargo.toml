@@ -6,6 +6,9 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+authors = ["Vagmi Mudumbai <vagmi.mudumbai@gmail.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/vagmi/kmk"
 
 [workspace.dependencies]
 kamukkam-core = { path = "crates/kamukkam-core" }
