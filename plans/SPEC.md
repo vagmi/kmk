@@ -584,6 +584,14 @@ The repository is a Cargo workspace:
 
 Further command line tools can be added as crates that use the core library.
 
+### Builds and releases
+
+The Rust version is pinned in `rust-toolchain.toml`. GitHub Actions are pinned to exact commits.
+
+- **CI** checks formatting and lints, and runs all tests on static musl builds for x86-64 and arm64 Linux. The command line tests use SeaweedFS. GCS and AWS are not tested in CI.
+- **Releases** are made by pushing a tag such as `v0.1.0`, which must match the version in `Cargo.toml`. They contain static Linux programs for x86-64 and arm64, a signed and notarized macOS program for Apple Silicon, and their checksums.
+- Release builds use no cache, and the Apple credentials are only available to the signing steps.
+
 ## 12. Milestones
 
 ### M0: Podman spike (done, 2026-12-24)

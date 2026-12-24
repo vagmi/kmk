@@ -1,0 +1,76 @@
+name: CI
+
+# Tests the static Linux builds that get released, on both architectures. The
+# command line tests run against SeaweedFS, which provides an S3 bucket.
+#
+# Actions are pinned to exact commits. The comment beside each is its version.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the version in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    services:
+      seaweedfs:
+        image: chrislusf/seaweedfs:4.59
+        # These open an empty bucket that only exists for this run.
+        env:
+          AWS_ACCESS_KEY_ID: ci
+          AWS_SECRET_ACCESS_KEY: ci-secret
+          S3_BUCKET: kmk-ci
+        ports:
+          - 8333:8333
+        options: >-
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:8333/healthz"
+          --health-interval 2s
+          --health-retries 30
+    env:
+      AWS_ACCESS_KEY_ID: ci
+      AWS_SECRET_ACCESS_KEY: ci-secret
+      AWS_EC2_METADATA_DISABLED: "true"
+      KAMUKKAM_TEST_STORE: s3://kmk-ci/tests?endpoint=http://127.0.0.1:8333
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # musl-tools builds the C parts. zsh and fish are for the shell hook tests,
+      # which skip shells that are not installed.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools zsh fish
+      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo test --workspace --locked --target ${{ matrix.target }}

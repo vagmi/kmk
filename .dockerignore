@@ -1,6 +1,9 @@
 target
 plans
 examples
+packaging
 .git
+.github
 .envrc
+rust-toolchain.toml
 *.md

@@ -94,13 +94,23 @@ To clean up, leave both containers and run `docker compose down --volumes`.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.95 or later, on macOS or Linux. From a copy of this repository:
+Download the program for your computer. On Linux it has no dependencies, and works on any distribution.
+
+```bash
+# macOS on Apple Silicon. On Linux, use kmk-linux-x86_64 or kmk-linux-arm64
+name=kmk-macos-arm64
+
+curl -fsSLO https://github.com/vagmi/kmk/releases/latest/download/$name.tar.gz
+curl -fsSL https://github.com/vagmi/kmk/releases/latest/download/SHA256SUMS | grep $name | shasum -a 256 -c
+tar -xzf $name.tar.gz
+sudo install -m 755 kmk /usr/local/bin/kmk
+```
+
+Or build it yourself, for example on an Intel Mac. You need [Rust](https://rustup.rs) 1.100 or later, and a copy of this repository:
 
 ```bash
 cargo install --locked --path crates/kamukkam-cli
 ```
-
-This installs the `kmk` command.
 
 ## Set up a project
 
