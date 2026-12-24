@@ -1,22 +1,28 @@
-use std::{env, process::ExitCode};
+use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use futures::{StreamExt, stream};
-use kamukkam_core::{Error, IdentityKey, Label, StoreUrl};
+use kamukkam_core::{BundleName, Error, IdentityKey, Label, StoreUrl};
 
 use crate::{
-    config::{self, Locations},
-    message,
+    config::{self, Locations, StoreSource},
+    environment, message,
+    project::Project,
 };
 
-pub async fn init(store: StoreUrl, label: Label) -> Result<ExitCode> {
+pub async fn init(store: StoreUrl, label: Label, bundle: Option<BundleName>) -> Result<ExitCode> {
+    let project = bundle
+        .map(|bundle| Project::prepare(&store, &bundle))
+        .transpose()?;
     let locations = Locations::find()?;
     let existing = locations.load()?;
-    if let Some(config) = &existing
+    // A project names its own store, so this machine's settings can stay as they are.
+    if project.is_none()
+        && let Some(config) = &existing
         && config.store.parse::<StoreUrl>().ok().as_ref() != Some(&store)
     {
         bail!(
-            "{} is already set up for {}; use KAMUKKAM_CONFIG to keep a second configuration",
+            "{} is already set up for {}; pass --bundle to create a project with its own store",
             locations.config.display(),
             config.store
         );
@@ -24,7 +30,10 @@ pub async fn init(store: StoreUrl, label: Label) -> Result<ExitCode> {
 
     // The key is saved before the store refers to it, so that an interruption
     // cannot leave a store that nobody can open. Rerunning continues from there.
-    let path = locations.new_identity_file();
+    let path = match &existing {
+        Some(config) => locations.identity_file(config)?,
+        None => locations.new_identity_file(),
+    };
     let key = match config::read_identity(&path)? {
         Some(key) => key,
         None => {
@@ -37,40 +46,61 @@ pub async fn init(store: StoreUrl, label: Label) -> Result<ExitCode> {
     if let Some(directory) = store.directory() {
         config::create_private_directory(directory)?;
     }
-    let vault = locations.vault(&store, key)?;
-    let label = match vault.init(label.clone()).await {
-        Ok(_) => label,
+    let vault = locations.vault(&store, key).await?;
+    let (label, created) = match vault.init(label.clone()).await {
+        Ok(_) => (label, true),
         // Ours, from an earlier attempt that stopped before saving its settings.
-        Err(Error::AlreadyInitialised) if existing.is_none() => {
+        Err(Error::AlreadyInitialised) if existing.is_none() || project.is_some() => {
             let registry = vault.registry().await.map_err(|error| match error {
                 Error::NotTrusted | Error::NotARecipient { .. } => Error::AlreadyInitialised,
                 other => other,
             })?;
-            registry.find_active(vault.public())?.0.clone()
+            (registry.find_active(vault.public())?.0.clone(), false)
         }
         Err(error) => return Err(error.into()),
     };
 
-    config::write_config(&locations.config, &config::settings(&store, &label, &path)?)?;
+    if existing.is_none() {
+        let settings = config::settings(&store, &label, &path)?;
+        config::write_config(&locations.config, &settings)?;
+    }
+    if let Some(project) = &project {
+        project.write()?;
+        // Whoever creates a project does not need to be asked about it.
+        environment::allow_project(&locations, project)?;
+    }
 
-    println!("Created a store at {store}");
+    if created {
+        println!("Created a store at {store}");
+    } else {
+        println!("This machine already has access to the store at {store}");
+    }
     println!("Identity:      {label}");
     println!("Fingerprint:   {}", vault.public().fingerprint());
     println!("Private key:   {}", path.display());
     println!("Configuration: {}", locations.config.display());
-    println!();
-    println!("This key is the only way to read the store. Add a recovery key now:");
-    println!("  kamukkam identity keygen --label recovery --output recovery.key");
-    println!("  kamukkam identity add --label recovery --pubkey-file recovery.key.pub --scope '*'");
+    if let Some(project) = &project {
+        println!("Project:       {}", project.path.display());
+    }
+    if created {
+        println!();
+        println!("This key is the only way to read the store. Add a recovery key now:");
+        println!("  kamukkam identity keygen --label recovery --output ~/recovery.key");
+        println!(
+            "  kamukkam identity add --label recovery --pubkey-file ~/recovery.key.pub --scope '*'"
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
 pub async fn status() -> Result<ExitCode> {
-    let session = config::session()?;
+    let session = config::session().await?;
     let vault = &session.vault;
     println!("Store:       {}", session.store);
-    if env::var_os("KAMUKKAM_STORE").is_some_and(|v| !v.is_empty()) {
-        println!("             (from KAMUKKAM_STORE)");
+    match &session.source {
+        StoreSource::Environment => println!("             (from KAMUKKAM_STORE)"),
+        StoreSource::Project(path) => println!("             (from {})", path.display()),
+        StoreSource::Settings => {}
     }
     println!("Fingerprint: {}", vault.public().fingerprint());
 

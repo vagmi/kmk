@@ -321,14 +321,14 @@ The object store decides who can write. Because revisions are never overwritten,
 
 | Command | Purpose |
 |---|---|
-| `kamukkam init --store <url> --label <name>` | Create a new store and its first identity |
+| `kamukkam init --store <url> --label <name> [--bundle <bundle>]` | Create a new store and its first identity, and optionally a project file |
 | `kamukkam status` | Check the store, local identity, cache and recipient drift |
 
 ### Identities
 
 | Command | Purpose |
 |---|---|
-| `identity keygen --label <name> (--store <url> \| --output <file>)` | Generate a keypair offline, to set up this machine or in a separate file |
+| `identity keygen --label <name> [--store <url> \| --output <file>]` | Generate a keypair offline, to set up this machine or in a separate file |
 | `identity show [--public]` | Print the local public identity, fingerprint and current trust code |
 | `identity trust <code>` | Start trusting a store on a new machine |
 | `identity list` | List identities, scopes and status |
@@ -339,7 +339,8 @@ The object store decides who can write. Because revisions are never overwritten,
 
 | Command | Purpose |
 |---|---|
-| `secret set <bundle>/<key> [--stdin \| --file <path>]` | Create or update a value, prompting without echo by default |
+| `secret set <bundle>/<key> [- \| --file <path>]` | Create or update a value, prompting without echo by default |
+| `secret import <file> [--bundle <bundle>]` | Add every variable in a `.env` file, in one revision |
 | `secret get <bundle>/<key>` | Write the exact value to stdout |
 | `secret delete <bundle>/<key>` | Remove a key in a new revision |
 | `secret list [bundle]` | List keys in the caller's scope as `<bundle>/<key>` |
@@ -347,14 +348,40 @@ The object store decides who can write. Because revisions are never overwritten,
 | `secret rollback <bundle> --to <revision>` | Restore earlier contents as a new revision |
 | `secret reencrypt <bundle> \| --all` | Re-encrypt to the recipients in the registry |
 
+- In a project, the bundle can be left out: `secret set <key>`, `secret versions`, `secret rollback --to <revision>`.
+- `import` does not expand `$NAME`, skips empty values, and never prints values, even in errors.
 - `set` does not accept a value as an argument, because arguments leak into shell history and process listings.
 - `get` adds a newline only when printing to a terminal.
 - `status` exits with an error if any bundle in scope is unreadable or has the wrong recipients.
-- `--stdin` and `--file` preserve bytes exactly, including any trailing newline.
+- `-` reads the value from standard input, as in `pbpaste | kamukkam secret set KEY -`. `--stdin` does the same.
+- `-` and `--file` preserve bytes exactly, including any trailing newline.
 - `set` creates the bundle if needed, provided the caller's scope includes it.
 - `delete` does not erase the value from earlier revisions.
 
 **Rollback** decrypts the chosen revision, re-encrypts its contents to the **current** recipients, and writes the result as the next revision. For example, rolling back from 42 to 40 creates 43. The caller must have been a recipient of the chosen revision. Rollback also works when the newest revision is damaged or forged, which makes it the way to repair a bundle. The command warns that credentials rotated since then will return to their old values.
+
+### Projects and environment variables
+
+A `kamukkam.toml` in a project names its store and bundle. It holds no secrets and is meant to be committed. Commands look for it in the current directory and each one above.
+
+```toml
+store = "gs://example-secrets/dev"
+bundle = "myapp"
+```
+
+| Command | Purpose |
+|---|---|
+| `env exec [--bundle <bundle>] <command>` | Run a command with the secrets in its environment |
+| `env export [--bundle <bundle>] [bash\|zsh\|fish]` | Print shell commands that set them, for `eval` or a direnv `.envrc` |
+| `env hook bash\|zsh\|fish` | Print a script that loads them on entering a project and restores the environment on leaving |
+| `env allow`, `env deny` | Decide whether the hook may load this project |
+| `env reload` | Have the hook fetch the secrets again |
+
+- Secrets replace variables that are already set.
+- Keys that are not valid variable names, start with `KAMUKKAM_`, or hold a NUL byte are skipped with a warning.
+- The hook loads a project only after `env allow`, which covers the file's path and exact contents. Otherwise a cloned repository could load a bundle that its own scripts then read. `init --bundle` allows the project it creates.
+- The hook contacts the store only when the project, its file, its approval or the reload marker changes, not at every prompt.
+- `env exec` and `env export` are explicit, so they need no approval. The store must still be one this machine trusts.
 
 ### Hosts
 
@@ -518,6 +545,7 @@ lookup_timeout = "5s"
 failure_backoff = "30s"
 ```
 
+- The store comes from `KAMUKKAM_STORE`, then the project's `kamukkam.toml`, then this file.
 - `KAMUKKAM_STORE` and `KAMUKKAM_IDENTITY_FILE` override the file. `KAMUKKAM_CONFIG` chooses another file. With the first two set, no file is needed.
 - `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are respected, on macOS as well as Linux.
 - Store URLs can be `gs://`, `s3://` or `file://`.
@@ -588,6 +616,12 @@ KAMUKKAM_TEST_STORE=gs://bucket/prefix cargo test -p kamukkam-cli
 `identity` commands, re-encryption, drift reporting and recovery keys.
 
 **Done when:** a removed identity cannot decrypt new revisions, an interrupted add or remove can be completed by rerunning it, and the recovery key can restore access. Checked on GCS with a read-only service account in the role of the VM, named by `KAMUKKAM_TEST_READER_CREDENTIALS`.
+
+### M3.5: Projects (done, 2026-12-24)
+
+Project files, `env` commands, `.env` import, the README, a container image, and an example with two teammates in containers.
+
+**Done when:** someone new can follow the README from start to finish without help.
 
 ### M4: Hosts
 

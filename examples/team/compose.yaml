@@ -1,0 +1,29 @@
+# Two teammates, each in their own container with their own key.
+#
+# Nothing here needs a cloud account. The `bucket` volume stands in for your
+# storage bucket, and the `project` volume for your Git repository.
+#
+# The README explains how to use it.
+name: kamukkam-team
+
+x-teammate: &teammate
+  image: kamukkam:local
+  build: ../..
+  init: true
+  entrypoint: ["sleep", "infinity"]
+  working_dir: /project
+  volumes:
+    - bucket:/bucket
+    - project:/project
+
+services:
+  alice:
+    <<: *teammate
+    hostname: alice
+  bob:
+    <<: *teammate
+    hostname: bob
+
+volumes:
+  bucket:
+  project:

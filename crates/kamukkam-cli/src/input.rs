@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 /// Asks for a secret twice, without showing it.
 pub fn prompt_secret(name: &str) -> Result<SecretValue> {
     if !io::stdin().is_terminal() {
-        bail!("there is no terminal to ask for the value; use --stdin or --file");
+        bail!(
+            "there is no terminal to ask for the value; add - to read it from standard input, or use --file"
+        );
     }
     let mut first = Zeroizing::new(rpassword::prompt_password(format!("Value for {name}: "))?);
     let second = Zeroizing::new(rpassword::prompt_password("Repeat the value: ")?);
@@ -39,6 +41,19 @@ fn read_secret(source: impl Read) -> Result<SecretValue> {
         bail!("the value is longer than {MAX_SECRET_BYTES} bytes");
     }
     Ok(SecretValue::new(std::mem::take(&mut *bytes))?)
+}
+
+/// Reads a text file that holds secrets, or standard input for `-`.
+pub fn read_text(path: &Path) -> Result<Zeroizing<String>> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut text = Zeroizing::new(String::new());
+    if path == Path::new("-") {
+        io::stdin().lock().take(LIMIT).read_to_string(&mut text)
+    } else {
+        File::open(path).and_then(|file| file.take(LIMIT).read_to_string(&mut text))
+    }
+    .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(text)
 }
 
 /// Whether there is someone to ask.

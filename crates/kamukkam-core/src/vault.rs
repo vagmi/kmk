@@ -175,7 +175,11 @@ impl Vault {
             }
             return self.registry().await;
         }
-        let bytes = self.log.read(&stream, anchor.revision()).await?;
+        let bytes = match self.log.read(&stream, anchor.revision()).await {
+            // A code for another store can name a revision this one never had.
+            Err(Error::RevisionNotFound { .. }) => return Err(Error::AnchorMismatch),
+            result => result?,
+        };
         let found = Seen {
             revision: anchor.revision(),
             hash: crypto::sha256(&bytes),
@@ -227,7 +231,13 @@ impl Vault {
         while registry.revision < latest {
             let revision = next(&stream, registry.revision)?;
             let bytes = self.log.read(&stream, revision).await?;
-            let signed: Signed<Registry> = self.open(&stream, revision, &bytes)?;
+            let signed: Signed<Registry> =
+                self.open(&stream, revision, &bytes)
+                    .map_err(|error| match error {
+                        // It could read the revision before this one.
+                        Error::NotARecipient { .. } => Error::Removed,
+                        other => other,
+                    })?;
             let untrusted = |reason: String| Error::Untrusted {
                 stream: stream.clone(),
                 revision,
@@ -257,9 +267,23 @@ impl Vault {
     pub async fn bundle_at(&self, name: &BundleName, revision: Revision) -> Result<Bundle> {
         let stream = Stream::Bundle(name.clone());
         let bytes = self.log.read(&stream, revision).await?;
-        let signed = self.open(&stream, revision, &bytes)?;
+        let signed = self.open_bundle(&stream, revision, &bytes).await?;
         Bundle::check_signer(&signed, &self.registry().await?)?;
         Ok(signed.payload)
+    }
+
+    async fn open_bundle(
+        &self,
+        stream: &Stream,
+        revision: Revision,
+        bytes: &[u8],
+    ) -> Result<Signed<Bundle>> {
+        let result = self.open(stream, revision, bytes);
+        if let Err(Error::NotARecipient { .. }) = result {
+            // The registry may give the real reason: no trust yet, or removed.
+            self.registry().await?;
+        }
+        result
     }
 
     /// Reads the bundle first, then a registry that is at least as new.
@@ -273,7 +297,7 @@ impl Vault {
             return Ok((None, self.registry().await?));
         };
         let bytes = self.log.read(&stream, revision).await?;
-        let signed = self.open(&stream, revision, &bytes)?;
+        let signed = self.open_bundle(&stream, revision, &bytes).await?;
         let registry = self.registry().await?;
         Bundle::check_signer(&signed, &registry)?;
         self.log.accept(&stream, revision, &bytes)?;
@@ -546,9 +570,14 @@ impl Vault {
             let author = current.find_active(&self.public)?.0.clone();
             let mut identities = current.identities.clone();
             match identities.get_mut(label) {
+                Some(entry) if entry.status == IdentityStatus::Revoked => {
+                    return Err(Error::InvalidRegistryChange(format!(
+                        "{label} was removed, which is permanent; they need a new key and a new label"
+                    )));
+                }
                 Some(entry) if entry.identity() != *identity => {
                     return Err(Error::InvalidRegistryChange(format!(
-                        "{label} already exists with different keys"
+                        "{label} already has a different key; add the new one with another label, such as {label}-2"
                     )));
                 }
                 Some(entry) => entry.scope = entry.scope.union(scope),

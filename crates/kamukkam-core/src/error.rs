@@ -30,11 +30,11 @@ pub enum Error {
         "this machine does not know which registry to trust; it needs the code from an existing identity"
     )]
     NotTrusted,
-    #[error("the store's registry does not match the trust code")]
+    #[error("the trust code does not match this store")]
     AnchorMismatch,
     #[error("this machine already trusts a different registry revision")]
     AlreadyTrusted,
-    #[error("invalid trust code")]
+    #[error("expected a trust code, such as 7-3f2a9c... with 32 characters after the dash")]
     InvalidAnchor,
     #[error("the store already has a registry")]
     AlreadyInitialised,
@@ -57,7 +57,10 @@ pub enum Error {
     NewRecipients(Vec<Label>),
     #[error("identity {0} does not exist")]
     IdentityNotFound(Label),
-    #[error("invalid registry change: {0}")]
+    /// This machine trusted the store as a member, and no longer is one.
+    #[error("this identity no longer has access to the store; it was probably removed")]
+    Removed,
+    #[error("this change is not allowed: {0}")]
     InvalidRegistryChange(String),
 
     /// The store offers something older than this machine has already seen.

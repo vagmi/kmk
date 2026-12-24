@@ -1,0 +1,301 @@
+# kamukkam
+
+**Share your project's secrets with your team, without sharing a password.**
+
+kamukkam (கமுக்கம், "secrecy") keeps your team's environment variables encrypted in a storage bucket you own. There is no server to run. If you have used encrypted credentials in Rails, the idea will feel familiar, with one difference: there is no master key to pass around. Everyone has their own key, and you can add or remove people one at a time.
+
+A new teammate clones the repository, gets approved once, and runs:
+
+```bash
+kamukkam env exec docker compose up
+```
+
+No `.env` file to ask for, and none to leak.
+
+> kamukkam is new and has not had an independent security review. Stores can be in Google Cloud Storage or a local folder. S3 is planned.
+
+**Contents:** [Try it](#try-it-with-two-containers) · [Install](#install) · [Set up a project](#set-up-a-project) · [Join a project](#join-a-project) · [Everyday use](#everyday-use) · [When someone leaves](#when-someone-leaves) · [Troubleshooting](#troubleshooting)
+
+## Try it with two containers
+
+The quickest way to see how it works is to play both sides. This starts two containers, one for Alice and one for Bob. You need Docker and a copy of this repository, but no cloud account.
+
+```bash
+cd examples/team
+docker compose up --build --detach
+```
+
+The first build takes a few minutes. Then open two terminals in that folder, one for each person. Both start in the same shared folder, which stands in for your Git repository.
+
+```bash
+docker compose exec alice bash     # terminal 1
+docker compose exec bob bash     # terminal 2
+```
+
+**1. Alice** sets up the project and adds a secret:
+
+```bash
+kamukkam init --store file:///bucket --label alice --bundle myapp
+kamukkam secret set DATABASE_URL
+```
+
+It asks for the value twice and does not show it. Type or paste anything you like.
+
+**2. Bob** tries to use it, but this machine has no identity yet. He creates his own key and saves the public half in the shared folder:
+
+```bash
+kamukkam env exec printenv DATABASE_URL
+kamukkam identity keygen --label bob
+kamukkam identity show --public > bob.pub
+```
+
+**3. Alice** lets him in. She is asked whether the fingerprint matches the one on his screen:
+
+```bash
+kamukkam identity add --label bob --pubkey-file bob.pub --scope myapp
+```
+
+**4. Bob** enters the trust code from Alice's screen, which looks like `2-765c5e08955075d9aeba7debd6926941`, and he is in:
+
+```bash
+kamukkam identity trust <code>
+kamukkam env exec printenv DATABASE_URL
+```
+
+To clean up, leave both containers and run `docker compose down --volumes`.
+
+## Install
+
+You need [Rust](https://rustup.rs) 1.89 or later, on macOS or Linux. From a copy of this repository:
+
+```bash
+cargo install --locked --path crates/kamukkam-cli
+```
+
+## Set up a project
+
+One person does this once.
+
+**1. Create a bucket** and sign in to Google Cloud on your machine:
+
+```bash
+gcloud storage buckets create gs://acme-secrets --location=us-central1 \
+  --uniform-bucket-level-access --public-access-prevention
+gcloud auth application-default login
+```
+
+**2. Set up kamukkam** in your project's folder:
+
+```bash
+kamukkam init --store gs://acme-secrets/dev --label alice --bundle myapp
+```
+
+This creates your key, which stays on your machine, and a small `kamukkam.toml`:
+
+```toml
+store = "gs://acme-secrets/dev"
+bundle = "myapp"
+```
+
+A *bundle* is a set of secrets that belong together, usually one for each application. The file holds no secrets.
+
+**3. Bring in your existing `.env`**, or add secrets one at a time:
+
+```bash
+kamukkam secret import .env
+kamukkam secret set STRIPE_KEY              # asks for the value
+pbpaste | kamukkam secret set STRIPE_KEY -  # or takes it from the clipboard
+```
+
+On Linux, use `wl-paste --no-newline` or `xclip -selection clipboard -o` instead of `pbpaste`.
+
+Read what `import` prints before going on. It skips empty variables, keeps `${...}` as it is without expanding it, and replaces secrets that already exist.
+
+**4. Commit `kamukkam.toml`**, then delete `.env`. If it was ever committed, change those secrets too, because they are still in your Git history.
+
+**5. Make a recovery key.** If your laptop is the only way in, losing it means losing the secrets.
+
+```bash
+kamukkam identity keygen --label recovery --output ~/recovery.key
+kamukkam identity add --label recovery --pubkey-file ~/recovery.key.pub --scope '*'
+```
+
+Move `recovery.key` somewhere safe and offline, together with the trust code that is printed and the store's address. See [if you lose your laptop](#if-you-lose-your-laptop).
+
+## Join a project
+
+You need the repository, kamukkam installed, and a teammate who has access and can also change who can use the bucket.
+
+**1. You** create your key, in the project's folder, and send `bob.pub` to your teammate. It is not secret, so chat or email is fine.
+
+```bash
+kamukkam identity keygen --label bob
+kamukkam identity show --public > bob.pub
+```
+
+A label belongs to one key for good. If you use several machines, give each its own, such as `bob-laptop`.
+
+**2. Your teammate** gives you access to the bucket, then to the secrets:
+
+```bash
+for role in objectViewer objectCreator; do
+  gcloud storage buckets add-iam-policy-binding gs://acme-secrets \
+    --member=user:bob@example.com --role=roles/storage.$role
+done
+
+kamukkam identity add --label bob --pubkey-file bob.pub --scope myapp
+```
+
+`--scope` lists the bundles you can use, separated by commas, or `'*'` for all of them.
+
+They are shown a fingerprint, and should check it against yours, from `kamukkam identity show`. Compare them some other way than you sent the file, such as on a call, so that you both know the key was not swapped. They then send you a trust code.
+
+**3. You** sign in and enter the code:
+
+```bash
+gcloud auth application-default login
+kamukkam identity trust <code>
+```
+
+That is all. Try `kamukkam secret list`.
+
+You only need one key. To join a project with a different store, skip `keygen`, send the same public identity, and enter the trust code for that store.
+
+## Everyday use
+
+### Run something with the secrets
+
+```bash
+kamukkam env exec npm start
+kamukkam env exec bin/rails server
+```
+
+The command gets the project's secrets as environment variables, and nothing is written to disk.
+
+### Docker Compose
+
+List the variables a service needs, without values:
+
+```yaml
+services:
+  web:
+    build: .
+    environment:
+      - DATABASE_URL
+      - STRIPE_KEY
+```
+
+Then start it through kamukkam, and Compose passes the values on:
+
+```bash
+kamukkam env exec docker compose up
+```
+
+The image does not need kamukkam, and the secrets are not in it. For a single container, use `kamukkam env exec docker run -e DATABASE_URL myimage`. Anyone who can use Docker on your machine can see the variables with `docker inspect`.
+
+### Load them automatically
+
+Like [direnv](https://direnv.net), kamukkam can load the secrets when you enter a project and remove them when you leave. Add one line to your shell's startup file:
+
+| Shell | File | Line |
+|---|---|---|
+| zsh | `~/.zshrc` | `eval "$(kamukkam env hook zsh)"` |
+| bash | `~/.bashrc` | `eval "$(kamukkam env hook bash)"` |
+| fish | `~/.config/fish/config.fish` | `kamukkam env hook fish \| source` |
+
+Open a new terminal, go to the project, and allow it once:
+
+```bash
+kamukkam env allow
+```
+
+You are asked again if `kamukkam.toml` changes, so that nobody can point your shell at different secrets without you noticing. After a teammate changes a value, run `kamukkam env reload`.
+
+**Already using direnv?** You do not need the hook. Put this in the project's `.envrc`:
+
+```bash
+watch_file kamukkam.toml
+eval "$(kamukkam env export)"
+```
+
+### Change, look up and undo
+
+```bash
+kamukkam secret list                  # names only
+kamukkam secret get DATABASE_URL
+kamukkam secret set DATABASE_URL      # everyone gets it the next time they run something
+kamukkam secret delete OLD_KEY
+kamukkam secret versions              # who changed something, and when
+kamukkam identity list                # who has access
+kamukkam secret rollback --to 3
+```
+
+You can only see and restore versions from after you joined.
+
+### More than one environment
+
+Use a bundle for each, and give people only the ones they need:
+
+```bash
+kamukkam secret set myapp-staging/DATABASE_URL
+kamukkam env exec --bundle myapp-staging bin/deploy
+kamukkam identity add --label bob --pubkey-file bob.pub --scope myapp-staging
+```
+
+Adding someone again, with the same key, widens their access. It never takes any away.
+
+## When someone leaves
+
+```bash
+kamukkam identity remove --label bob
+```
+
+They cannot read anything new from then on. This also lists every secret they could read, so that you can change them, because they may have kept copies.
+
+Then remove their access to the bucket. Until you do, they can still read old versions.
+
+```bash
+for role in objectViewer objectCreator; do
+  gcloud storage buckets remove-iam-policy-binding gs://acme-secrets \
+    --member=user:bob@example.com --role=roles/storage.$role
+done
+```
+
+Removing is permanent. If they come back, they need a new key and a new label.
+
+### If you lose your laptop
+
+Create a key on the new one, and have a teammate add it with a new label, such as `bob-2`, then remove the old label.
+
+If nobody else has access, use the recovery key. On the new laptop, in the project's folder:
+
+```bash
+kamukkam identity keygen --label alice-2
+kamukkam identity show --public > alice-2.pub
+
+export KAMUKKAM_IDENTITY_FILE=/path/to/recovery.key
+kamukkam identity trust <the code stored with the recovery key>
+kamukkam identity add --label alice-2 --pubkey-file alice-2.pub --scope '*'
+kamukkam identity remove --label alice
+unset KAMUKKAM_IDENTITY_FILE
+```
+
+This laptop now trusts the store, so you can go straight to `kamukkam secret list`.
+
+## Troubleshooting
+
+| You see | What to do |
+|---|---|
+| `this machine does not know which registry to trust` | Enter the code from your teammate with `kamukkam identity trust <code>`. |
+| `this identity cannot decrypt ...` | Ask someone with access to run `kamukkam identity add` for you, with a scope that includes this bundle. |
+| `Access denied` | This is Google Cloud, not kamukkam. Check your access to the bucket, and that you ran `gcloud auth application-default login`. |
+| `... is not allowed yet` | Check `kamukkam.toml`, then run `kamukkam env allow`. |
+| Your app still has an old value | Restart it. With the shell hook, run `kamukkam env reload` first. |
+| `the trust code does not match this store` | Each store has its own code. Ask for the one for this project. |
+| `... no longer has access to the store` | Someone removed you. To return, you need a new key and a new label. |
+
+`kamukkam status` checks your setup, and that everyone's access is up to date. Every command explains itself with `--help`.
+
+There is no offline mode yet, so commands need to reach the bucket. Running your app does not, once it has started.
+
+For how it works and what it protects against, see the [specification](plans/SPEC.md).

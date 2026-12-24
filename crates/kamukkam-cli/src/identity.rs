@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read},
     path::Path,
@@ -16,6 +17,7 @@ use crate::{
     IdentityCommand,
     config::{self, Locations},
     input, message,
+    project::Project,
     secret::PARALLEL_READS,
 };
 
@@ -26,17 +28,11 @@ pub async fn run(command: IdentityCommand) -> Result<ExitCode> {
     match command {
         IdentityCommand::Keygen {
             label,
-            store: Some(store),
-            ..
-        } => keygen_here(label, store),
-        IdentityCommand::Keygen {
-            label,
             output: Some(output),
             ..
         } => keygen_to(label, &output),
-        // clap requires one or the other.
-        IdentityCommand::Keygen { .. } => bail!("pass --store or --output"),
-        IdentityCommand::Show { public } => show(public),
+        IdentityCommand::Keygen { label, store, .. } => keygen_here(label, store),
+        IdentityCommand::Show { public } => show(public).await,
         IdentityCommand::Trust { code } => trust(code).await,
         IdentityCommand::List => list().await,
         IdentityCommand::Add {
@@ -49,14 +45,21 @@ pub async fn run(command: IdentityCommand) -> Result<ExitCode> {
     }
 }
 
-fn keygen_here(label: Label, store: StoreUrl) -> Result<ExitCode> {
+fn keygen_here(label: Label, store: Option<StoreUrl>) -> Result<ExitCode> {
     let locations = Locations::find()?;
     if locations.load()?.is_some() {
+        // One identity can be a member of any number of stores.
         bail!(
-            "this machine already has an identity, set up in {}; see `kamukkam identity show`",
-            locations.config.display()
+            "this machine already has an identity; to join another store, send the output of `kamukkam identity show --public` to someone who has access"
         );
     }
+    let store = match (store, Project::find()?) {
+        (Some(store), _) => store,
+        (None, Some(project)) => project.store,
+        (None, None) => {
+            bail!("there is no kamukkam.toml here; pass --store, or --output for a separate key")
+        }
+    };
     let path = locations.new_identity_file();
     // A key without settings is from an attempt that was interrupted.
     let key = match config::read_identity(&path)? {
@@ -93,8 +96,8 @@ fn describe_new_key(label: &Label, key: &IdentityKey, path: &Path, public: &Path
     println!("  kamukkam identity add --label {label} --pubkey-file <file> --scope <bundles>");
 }
 
-fn show(public: bool) -> Result<ExitCode> {
-    let session = config::session()?;
+async fn show(public: bool) -> Result<ExitCode> {
+    let session = config::session().await?;
     let identity = session.vault.public();
     if public {
         println!("{identity}");
@@ -106,13 +109,12 @@ fn show(public: bool) -> Result<ExitCode> {
         Ok(code) => println!("Trust code:  {code}"),
         Err(_) => println!("Trust code:  none; this machine does not trust the store yet"),
     }
-    println!("Public identity:");
-    println!("{identity}");
+    println!("To print the public identity for a teammate, add --public.");
     Ok(ExitCode::SUCCESS)
 }
 
 async fn trust(code: Anchor) -> Result<ExitCode> {
-    let session = config::session()?;
+    let session = config::session().await?;
     let registry = session.vault.trust(&code).await?;
     let (label, entry) = registry.find_active(session.vault.public())?;
     println!("This machine now trusts {}", session.store);
@@ -121,7 +123,7 @@ async fn trust(code: Anchor) -> Result<ExitCode> {
 }
 
 async fn list() -> Result<ExitCode> {
-    let vault = config::session()?.vault;
+    let vault = config::session().await?.vault;
     let registry = vault.registry().await?;
     let width = registry
         .identities
@@ -157,7 +159,7 @@ async fn add(
     scope: Scope,
     expected: Option<String>,
 ) -> Result<ExitCode> {
-    let vault = config::session()?.vault;
+    let vault = config::session().await?.vault;
     let identity = read_public(file)?;
     let fingerprint = identity.fingerprint();
     match expected {
@@ -172,7 +174,7 @@ async fn add(
             eprintln!("Identity:    {label}");
             eprintln!("Scope:       {scope}");
             eprintln!("Fingerprint: {fingerprint}");
-            if !input::confirm("Is this the fingerprint shown on the other machine?")? {
+            if !input::confirm("Is this the fingerprint its owner sees?")? {
                 bail!("nothing was changed");
             }
         }
@@ -202,7 +204,7 @@ async fn add(
 }
 
 async fn remove(label: Label, yes: bool) -> Result<ExitCode> {
-    let vault = config::session()?.vault;
+    let vault = config::session().await?.vault;
     if !yes {
         if !input::can_ask() {
             bail!("there is no terminal to confirm this; use --yes");
@@ -221,24 +223,89 @@ async fn remove(label: Label, yes: bool) -> Result<ExitCode> {
     })
     .await;
 
-    let bundles: Vec<_> = stream::iter(&names)
-        .map(|name| async { vault.bundle(name).await })
-        .buffered(PARALLEL_READS)
-        .collect()
-        .await;
     println!();
     println!("Now remove its access to the bucket. Until then it can still read old revisions.");
-    println!("It may have copies of these secrets. Change them where they are used:");
-    for bundle in bundles.into_iter().flatten().flatten() {
-        for key in bundle.secrets.keys() {
-            println!("  {}/{key}", bundle.bundle);
-        }
+    let mut known = Known::default();
+    for name in &names {
+        known.add(&vault, name, &label).await;
     }
+    known.print();
     if !complete {
         eprintln!("Some bundles were not re-encrypted. Run the same command again to finish.");
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What a removed identity has been able to read.
+#[derive(Default)]
+struct Known {
+    /// Still in use with a value it could read.
+    current: Vec<String>,
+    /// Deleted or rolled back since, but perhaps still valid elsewhere.
+    past: BTreeSet<String>,
+    unchecked: Vec<String>,
+}
+
+impl Known {
+    async fn add(&mut self, vault: &Vault, name: &BundleName, label: &Label) {
+        let (Ok(revisions), Ok(Some(newest))) =
+            (vault.revisions(name).await, vault.bundle(name).await)
+        else {
+            self.unchecked.push(name.to_string());
+            return;
+        };
+        let mut revisions = stream::iter(&revisions)
+            .map(|info| vault.bundle_at(name, info.revision))
+            .buffered(PARALLEL_READS);
+        let mut current = BTreeSet::new();
+        let mut complete = true;
+        while let Some(result) = revisions.next().await {
+            let Ok(bundle) = result else {
+                complete = false;
+                continue;
+            };
+            if !bundle.recipients.iter().any(|r| r.label == *label) {
+                continue;
+            }
+            for (key, value) in &bundle.secrets {
+                match newest.secrets.get(key) {
+                    Some(now) if now == value => {
+                        current.insert(format!("{name}/{key}"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.past.insert(format!("{name}/{key}"));
+                    }
+                }
+            }
+        }
+        self.current.extend(current);
+        if !complete {
+            self.unchecked.push(name.to_string());
+        }
+    }
+
+    fn print(&self) {
+        if !self.current.is_empty() {
+            println!("It may have copies of these secrets. Change them where they are used:");
+            for path in &self.current {
+                println!("  {path}");
+            }
+        }
+        if !self.past.is_empty() {
+            println!("It could also read these, which are no longer here. Cancel any still valid:");
+            for path in &self.past {
+                println!("  {path}");
+            }
+        }
+        if !self.unchecked.is_empty() {
+            println!(
+                "Some old revisions could not be checked, so there may be more in: {}",
+                self.unchecked.join(", ")
+            );
+        }
+    }
 }
 
 fn read_public(file: &Path) -> Result<PublicIdentity> {

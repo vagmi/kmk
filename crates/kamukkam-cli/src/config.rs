@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::project::Project;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -25,10 +27,10 @@ pub struct Config {
 pub struct Locations {
     pub config: PathBuf,
     identity_override: Option<PathBuf>,
-    state: PathBuf,
+    pub state: PathBuf,
 }
 
-fn non_empty(name: &str) -> Option<PathBuf> {
+pub fn non_empty(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|v| !v.is_empty()).map(Into::into)
 }
 
@@ -82,7 +84,7 @@ impl Locations {
 
     /// The record of trusted revisions. Each store has its own.
     fn witness(&self, store: &StoreUrl) -> Result<FileWitness> {
-        let name: String = Sha256::digest(store.as_str())[..16]
+        let name: String = Sha256::digest(store.id())[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
@@ -93,8 +95,15 @@ impl Locations {
         Ok(FileWitness::new(directory.join("seen.json")))
     }
 
-    pub fn vault(&self, store: &StoreUrl, key: IdentityKey) -> Result<Vault> {
-        let (objects, prefix) = store.open()?;
+    pub fn identity_file(&self, config: &Config) -> Result<PathBuf> {
+        match &self.identity_override {
+            Some(path) => Ok(path.clone()),
+            None => expand_home(&config.identity_file),
+        }
+    }
+
+    pub async fn vault(&self, store: &StoreUrl, key: IdentityKey) -> Result<Vault> {
+        let (objects, prefix) = store.open().await?;
         let witness = Arc::new(self.witness(store)?);
         Ok(Vault::new(objects, prefix, key, witness))
     }
@@ -103,34 +112,47 @@ impl Locations {
 /// What every command except `init` needs.
 pub struct Session {
     pub store: StoreUrl,
+    pub source: StoreSource,
     pub vault: Vault,
 }
 
-pub fn session() -> Result<Session> {
+/// What chose the store.
+pub enum StoreSource {
+    Environment,
+    Project(PathBuf),
+    Settings,
+}
+
+pub async fn session() -> Result<Session> {
     let locations = Locations::find()?;
     let config = locations.load()?;
     let missing = || {
         format!(
-            "{} does not exist; run `kamukkam init` or `kamukkam identity keygen` first",
+            "this machine has no identity yet ({} does not exist); to join a team, run `kamukkam identity keygen --label <name>`, or to create a store, `kamukkam init`",
             locations.config.display()
         )
     };
-    let store = match env::var("KAMUKKAM_STORE").ok().filter(|v| !v.is_empty()) {
-        Some(store) => store,
-        None => config.as_ref().with_context(missing)?.store.clone(),
-    }
-    .parse()?;
+    let (store, source) = if let Some(store) = non_empty("KAMUKKAM_STORE") {
+        let store = store.to_str().context("KAMUKKAM_STORE is not valid text")?;
+        (store.parse()?, StoreSource::Environment)
+    } else if let Some(project) = Project::find()? {
+        (project.store, StoreSource::Project(project.path))
+    } else {
+        let store = config.as_ref().with_context(missing)?.store.parse()?;
+        (store, StoreSource::Settings)
+    };
     // With both overrides, no configuration is needed. That is how a recovery
     // key is used on a new machine.
     let path = match (&locations.identity_override, &config) {
-        (Some(path), _) => path.clone(),
-        (None, config) => expand_home(&config.as_ref().with_context(missing)?.identity_file)?,
+        (Some(path), None) => path.clone(),
+        (_, config) => locations.identity_file(config.as_ref().with_context(missing)?)?,
     };
     let key = read_identity(&path)?
         .with_context(|| format!("the identity file {} does not exist", path.display()))?;
     Ok(Session {
-        vault: locations.vault(&store, key)?,
+        vault: locations.vault(&store, key).await?,
         store,
+        source,
     })
 }
 

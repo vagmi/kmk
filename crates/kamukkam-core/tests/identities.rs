@@ -95,16 +95,13 @@ async fn removed_identities_cannot_read_new_revisions() {
 
     assert!(matches!(
         vm.bundle(&bundle("myapp")).await,
-        Err(Error::NotARecipient { .. })
+        Err(Error::Removed)
     ));
-    assert!(matches!(
-        vm.registry().await,
-        Err(Error::NotARecipient { .. })
-    ));
+    assert!(matches!(vm.registry().await, Err(Error::Removed)));
     // Nor old ones, with this library. But the old files have not changed, and
     // its key still opens them. That is why removal calls for rotation.
     let old = vm.bundle_at(&bundle("myapp"), revision(2)).await;
-    assert!(matches!(old, Err(Error::NotARecipient { .. })));
+    assert!(matches!(old, Err(Error::Removed)));
     let file = f.dir.path().join(PREFIX).join("bundles/myapp/00000002.age");
     let saved = vm_key.to_secret_string();
     let age_key: age::pq::Identity = saved.expose_secret().parse().unwrap();
@@ -131,7 +128,7 @@ async fn an_identity_removed_during_a_write_loses_access() {
     assert_eq!(outcome.revision, revision(2));
     assert!(matches!(
         vm.bundle(&bundle("late")).await,
-        Err(Error::NotARecipient { .. })
+        Err(Error::Removed)
     ));
     assert_eq!(get(&f.vault, "late", "token").await.unwrap(), "x");
 }
@@ -202,6 +199,14 @@ async fn registry_rules() {
     assert_eq!(revoke(&f.vault, "vm").await.unwrap().revision, before);
     // Not even with new keys: a label always means the same identity.
     refused(add(&f.vault, "vm", &new, only(&["myapp"])).await);
+    // Nor with the old ones, which must not look like it worked.
+    let (f, _) = with_vm().await;
+    let old = f.vault.registry().await.unwrap().identities[&label("vm")].identity();
+    revoke(&f.vault, "vm").await.unwrap();
+    for name in ["vm", "vm-2"] {
+        let (name, scope) = (label(name), only(&["myapp"]));
+        refused(f.vault.add_identity(&name, &old, &scope).await);
+    }
 }
 
 #[tokio::test]

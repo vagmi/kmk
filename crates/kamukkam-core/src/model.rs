@@ -239,7 +239,9 @@ impl Registry {
             if !encryption.insert(entry.public_key.as_str())
                 || !signing.insert(entry.signing_key.to_string())
             {
-                return Err(format!("{label} reuses a key of another identity"));
+                return Err(format!(
+                    "the key of {label} already belongs to another identity, or to one that was removed"
+                ));
             }
         }
         if !self.active().any(|(_, entry)| entry.scope == Scope::All) {

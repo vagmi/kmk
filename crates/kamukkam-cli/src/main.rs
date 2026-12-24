@@ -1,18 +1,21 @@
 //! The `kamukkam` command.
 
 mod config;
+mod dotenv;
+mod environment;
 mod identity;
 mod input;
 mod message;
+mod project;
 mod secret;
 mod setup;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
 use kamukkam_core::{Anchor, BundleName, Error, KeyName, Label, Revision, Scope, StoreUrl};
 
-/// Encrypted secrets on object storage, for Podman and people.
+/// Encrypted secrets on object storage, shared by a team and its servers.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -30,12 +33,18 @@ enum Command {
         /// A name for this machine's identity
         #[arg(long)]
         label: Label,
+        /// Also write kamukkam.toml here, for a project that uses this bundle
+        #[arg(long)]
+        bundle: Option<BundleName>,
     },
-    /// Check the store, this identity, and who can read each bundle
+    /// Check the store, this identity, and that everyone's access is up to date
     Status,
     /// Manage who can use the store
     #[command(subcommand)]
     Identity(IdentityCommand),
+    /// Use a project's secrets as environment variables
+    #[command(subcommand)]
+    Env(EnvCommand),
     /// Read and change secrets
     #[command(subcommand)]
     Secret(SecretCommand),
@@ -48,8 +57,8 @@ enum IdentityCommand {
         /// A name for the identity
         #[arg(long)]
         label: Label,
-        /// Set this machine up to use a store
-        #[arg(long, required_unless_present = "output")]
+        /// The store this machine will use. Taken from kamukkam.toml by default
+        #[arg(long)]
         store: Option<StoreUrl>,
         /// Write the key to this file instead, such as for a recovery key
         #[arg(long, value_name = "PATH", conflicts_with = "store")]
@@ -90,24 +99,77 @@ enum IdentityCommand {
 }
 
 #[derive(Subcommand)]
+enum EnvCommand {
+    /// Run a command with the project's secrets in its environment
+    Exec {
+        /// Use this bundle instead of the one in kamukkam.toml
+        #[arg(long)]
+        bundle: Option<BundleName>,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
+    /// Print shell commands that set the project's secrets, for use with eval
+    Export {
+        #[arg(long)]
+        bundle: Option<BundleName>,
+        #[arg(value_enum, default_value_t = Shell::Bash)]
+        shell: Shell,
+    },
+    /// Print a script that loads secrets on entering a project, for a shell's startup file
+    Hook {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Let the shell hook load this project's secrets
+    Allow,
+    /// Stop the shell hook from loading this project's secrets
+    Deny,
+    /// Have the shell hook fetch the secrets again
+    Reload,
+    /// Called by the shell hook before each prompt
+    #[command(hide = true)]
+    Update {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+#[derive(Subcommand)]
 enum SecretCommand {
     /// Create or update a secret, asking for its value unless told otherwise
     Set {
-        /// <bundle>/<key>
+        /// <bundle>/<key>, or only <key> in a project with a kamukkam.toml
         path: SecretPath,
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
         recipients: Recipients,
     },
+    /// Add every variable in a .env file, in one new revision
+    Import {
+        /// The file to read, or - for standard input
+        file: PathBuf,
+        /// Use this bundle instead of the one in kamukkam.toml
+        #[arg(long)]
+        bundle: Option<BundleName>,
+        #[command(flatten)]
+        recipients: Recipients,
+    },
     /// Print the value of a secret
     Get {
-        /// <bundle>/<key>
+        /// <bundle>/<key>, or only <key> in a project with a kamukkam.toml
         path: SecretPath,
     },
     /// Remove a secret. Earlier revisions still contain it
     Delete {
-        /// <bundle>/<key>
+        /// <bundle>/<key>, or only <key> in a project with a kamukkam.toml
         path: SecretPath,
         #[command(flatten)]
         recipients: Recipients,
@@ -119,14 +181,16 @@ enum SecretCommand {
     },
     /// List the revisions of a bundle, newest first
     Versions {
-        bundle: BundleName,
+        /// Taken from kamukkam.toml by default
+        bundle: Option<BundleName>,
         /// How many revisions to show
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
     /// Restore the contents of an earlier revision, as a new revision
     Rollback {
-        bundle: BundleName,
+        /// Taken from kamukkam.toml by default
+        bundle: Option<BundleName>,
         /// The revision to restore
         #[arg(long, value_parser = parse_revision)]
         to: Revision,
@@ -146,7 +210,10 @@ enum SecretCommand {
 #[derive(Args)]
 #[group(multiple = false)]
 struct Source {
-    /// Read the value from standard input, exactly as it is
+    /// Read the value from standard input, as in `pbpaste | kamukkam secret set KEY -`
+    #[arg(value_name = "-", allow_hyphen_values = true)]
+    dash: Option<String>,
+    /// The same as -
     #[arg(long)]
     stdin: bool,
     /// Read the value from a file, exactly as it is
@@ -163,7 +230,8 @@ struct Recipients {
 
 #[derive(Clone)]
 struct SecretPath {
-    bundle: BundleName,
+    /// Taken from kamukkam.toml if missing.
+    bundle: Option<BundleName>,
     key: KeyName,
 }
 
@@ -171,11 +239,15 @@ impl std::str::FromStr for SecretPath {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, String> {
-        let (bundle, key) = value
-            .split_once('/')
-            .ok_or("expected <bundle>/<key>, such as myapp/db_password")?;
+        let (bundle, key) = match value.split_once('/') {
+            Some((bundle, key)) => {
+                let bundle = bundle.parse().map_err(|e: Error| e.to_string())?;
+                (Some(bundle), key)
+            }
+            None => (None, value),
+        };
         Ok(Self {
-            bundle: bundle.parse().map_err(|e: Error| e.to_string())?,
+            bundle,
             key: key.parse().map_err(|e: Error| e.to_string())?,
         })
     }
@@ -206,8 +278,13 @@ fn main() -> ExitCode {
 
 async fn run(command: Command) -> anyhow::Result<ExitCode> {
     match command {
-        Command::Init { store, label } => setup::init(store, label).await,
+        Command::Init {
+            store,
+            label,
+            bundle,
+        } => setup::init(store, label, bundle).await,
         Command::Status => setup::status().await,
+        Command::Env(command) => environment::run(command).await,
         Command::Identity(command) => identity::run(command).await,
         Command::Secret(command) => secret::run(command).await,
     }
@@ -219,7 +296,10 @@ fn hint(error: &Error) -> Option<&'static str> {
             "run `kamukkam identity trust <code>`, with the code that `kamukkam identity add` printed"
         }
         Error::AnchorMismatch => {
-            "check the code and the store; if both are right, someone may have replaced the store"
+            "each store has its own codes; if this is the right one, someone may have replaced the store"
+        }
+        Error::AlreadyInitialised => {
+            "to join it, run `kamukkam identity keygen --label <name> --store <url>`"
         }
         Error::NotInitialised => "run `kamukkam init` to create a store here",
         Error::NotARecipient { .. } => {

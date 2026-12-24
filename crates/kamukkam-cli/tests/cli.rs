@@ -1,7 +1,8 @@
 //! Runs the real command against a store.
 //!
 //! The store is a temporary directory, unless `KAMUKKAM_TEST_STORE` holds the
-//! URL of an empty location such as `gs://bucket/prefix`. Each test then uses
+//! URL of an empty location such as `gs://bucket/prefix`, or
+//! `s3://bucket/prefix?endpoint=http://localhost:8333`. Each test then uses
 //! its own prefix below it. Nothing in a
 //! bucket is deleted afterwards.
 //!
@@ -42,7 +43,7 @@ impl Machine {
             Ok(base) => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
                 let id = format!("{}-{}", std::process::id(), now.as_nanos());
-                (format!("{base}/{id}"), None)
+                (below(&base, &id), None)
             }
             Err(_) => {
                 let directory = tempfile::tempdir().unwrap();
@@ -115,12 +116,17 @@ impl Machine {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kamukkam"));
-        command.args(args).stdin(Stdio::null());
+        // Somewhere without a kamukkam.toml above it.
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .current_dir(self.home.path());
         // Leaves cloud credentials alone, and nothing else that matters here.
         for name in [
             "KAMUKKAM_STORE",
             "KAMUKKAM_CONFIG",
             "KAMUKKAM_IDENTITY_FILE",
+            "KAMUKKAM_ENV",
         ] {
             command.env_remove(name);
         }
@@ -185,15 +191,24 @@ impl Machine {
 
     /// The same identity and trust as the command, through the library. Used for
     /// what has no command yet.
-    fn vault(&self) -> Vault {
+    async fn vault(&self) -> Vault {
         let key: IdentityKey = fs::read_to_string(self.file("config/kamukkam/identity.key"))
             .unwrap()
             .parse()
             .unwrap();
         let mut stores = fs::read_dir(self.file("state/kamukkam/stores")).unwrap();
         let witness = stores.next().unwrap().unwrap().path().join("seen.json");
-        let (store, prefix) = self.store.parse::<StoreUrl>().unwrap().open().unwrap();
+        let url: StoreUrl = self.store.parse().unwrap();
+        let (store, prefix) = url.open().await.unwrap();
         Vault::new(store, prefix, key, Arc::new(FileWitness::new(witness)))
+    }
+}
+
+/// A location inside another one. S3 URLs can have options at the end.
+fn below(store: &str, name: &str) -> String {
+    match store.split_once('?') {
+        Some((location, options)) => format!("{location}/{name}?{options}"),
+        None => format!("{store}/{name}"),
     }
 }
 
@@ -306,13 +321,14 @@ fn mistakes_are_explained_and_change_nothing() {
             .contains("has no revision 9")
     );
     m.fails(&["secret", "reencrypt"]);
-    for path in ["myapp", "myapp/", "my.app/a", "../a", "myapp/a/b"] {
+    assert!(m.fails(&["secret", "get", "a"]).contains("name a bundle"));
+    for path in ["", "myapp/", "my.app/a", "../a", "myapp/a/b"] {
         m.fails(&["secret", "get", path]);
     }
     // A value on the command line would end up in shell history.
     assert!(
-        m.fails(&["secret", "set", "myapp/a", "value"])
-            .contains("unexpected argument")
+        m.fails(&["secret", "set", "myapp/a", "hunter2"])
+            .contains("shell history")
     );
     assert!(
         m.fails(&["secret", "set", "myapp/a"])
@@ -430,10 +446,12 @@ fn new_identities_get_access_only_when_approved() {
     let m = Machine::ready();
     m.set("myapp/a", b"1");
     let new = IdentityKey::generate().public();
-    block_on(
+    block_on(async {
         m.vault()
-            .add_identity(&"vm".parse().unwrap(), &new, &Scope::All),
-    )
+            .await
+            .add_identity(&"vm".parse().unwrap(), &new, &Scope::All)
+            .await
+    })
     .unwrap();
 
     let status = m.run(&["status"]);
@@ -453,7 +471,13 @@ fn new_identities_get_access_only_when_approved() {
     m.ok(&["status"]);
     m.set("myapp/a", b"2");
 
-    block_on(m.vault().revoke_identity(&"vm".parse().unwrap())).unwrap();
+    block_on(async {
+        m.vault()
+            .await
+            .revoke_identity(&"vm".parse().unwrap())
+            .await
+    })
+    .unwrap();
     let status = m.run(&["status"]);
     assert!(text(&status.stdout).contains("vm still has access but should not"));
     m.ok(&["secret", "reencrypt", "myapp"]);
@@ -576,7 +600,7 @@ fn trust_needs_the_right_code() {
     );
     assert!(
         vm.fails(&["identity", "trust", "7-abc"])
-            .contains("invalid trust code")
+            .contains("expected a trust code")
     );
     assert!(vm.fails(&["secret", "list"]).contains("identity trust"));
     vm.ok(&["identity", "trust", &code]);
@@ -598,7 +622,7 @@ fn interrupted_changes_are_finished_by_running_them_again() {
         .parse()
         .unwrap();
     block_on(async {
-        let vault = dev.vault();
+        let vault = dev.vault().await;
         vault
             .add_identity(&label, &public, &Scope::All)
             .await
@@ -614,7 +638,7 @@ fn interrupted_changes_are_finished_by_running_them_again() {
     assert_eq!(text(&vm.ok(&["secret", "list"])).lines().count(), 3);
 
     block_on(async {
-        let vault = dev.vault();
+        let vault = dev.vault().await;
         vault.revoke_identity(&label).await.unwrap();
         vault
             .reencrypt_bundle(&"two".parse().unwrap())
@@ -676,7 +700,7 @@ fn peers_are_limited_by_their_scope() {
     let list = text(&dev.ok(&["identity", "list"]));
     assert!(list.contains("extra,myapp"), "{list}");
     let taken = dev.add("peer", &dev.vm("thief").public_file(), "*");
-    assert!(text(&taken.stderr).contains("different keys"));
+    assert!(text(&taken.stderr).contains("different key"));
 }
 
 #[test]
@@ -754,4 +778,384 @@ fn keygen_does_not_replace_an_identity() {
         key
     );
     dev.fails(&["identity", "keygen", "--label", "x"]);
+}
+
+/// Awkward for a shell, a parser, or both.
+const AWKWARD: &str = "a'b\"c $HOME `id` $(id) \\ \\n ; & \n  two  # x %s !! தமிழ்";
+
+/// A machine in a project folder that `init` set up.
+fn project() -> Machine {
+    let m = Machine::new();
+    m.ok(&[
+        "init", "--store", &m.store, "--label", "dev", "--bundle", "myapp",
+    ]);
+    m
+}
+
+#[test]
+fn a_project_file_supplies_the_store_and_bundle() {
+    let m = project();
+    let written = fs::read_to_string(m.file("kamukkam.toml")).unwrap();
+    assert_eq!(
+        written,
+        format!("store = \"{}\"\nbundle = \"myapp\"\n", m.store)
+    );
+    m.set("API_KEY", b"1");
+    assert_eq!(m.ok(&["secret", "get", "API_KEY"]), b"1");
+    assert_eq!(m.ok(&["secret", "get", "myapp/API_KEY"]), b"1");
+    m.set("API_KEY", b"2");
+    m.ok(&["secret", "rollback", "--to", "1"]);
+    assert_eq!(text(&m.ok(&["secret", "versions"])).lines().count(), 4);
+
+    // It also applies in folders below, and is checked strictly.
+    fs::create_dir_all(m.file("src/deep")).unwrap();
+    let below = m
+        .command(&["secret", "get", "API_KEY"])
+        .current_dir(m.file("src/deep"))
+        .output()
+        .unwrap();
+    assert_eq!(below.stdout, b"1");
+    fs::write(
+        m.file("kamukkam.toml"),
+        format!("{written}password = \"x\"\n"),
+    )
+    .unwrap();
+    assert!(
+        m.fails(&["secret", "get", "API_KEY"])
+            .contains("kamukkam.toml is not valid")
+    );
+}
+
+#[test]
+fn a_teammate_joins_from_the_project_file() {
+    let dev = project();
+    dev.set("API_KEY", b"1");
+    let mate = Machine {
+        home: tempfile::tempdir().unwrap(),
+        store: dev.store.clone(),
+        directory: dev.directory.clone(),
+        reader: false,
+    };
+    // As if cloned.
+    fs::copy(dev.file("kamukkam.toml"), mate.file("kamukkam.toml")).unwrap();
+    assert!(
+        mate.fails(&["env", "exec", "true"])
+            .contains("identity keygen")
+    );
+    mate.ok(&["identity", "keygen", "--label", "mate"]);
+    dev.onboard("mate", &mate, "myapp");
+    assert_eq!(mate.ok(&["env", "exec", "printenv", "API_KEY"]), b"1\n");
+
+    // Their identity can join, or create, any number of other projects.
+    let store = below(&mate.store, "second");
+    fs::remove_file(mate.file("kamukkam.toml")).unwrap();
+    mate.ok(&[
+        "init", "--store", &store, "--label", "mate", "--bundle", "other",
+    ]);
+    mate.set("TOKEN", b"t");
+    assert_eq!(mate.ok(&["env", "exec", "printenv", "TOKEN"]), b"t\n");
+}
+
+#[test]
+fn exec_runs_a_command_with_the_secrets() {
+    let m = project();
+    m.set("AWKWARD", AWKWARD.as_bytes());
+    m.set("PLAIN", b"new");
+    m.set("not-a-variable", b"x");
+    m.set("BINARY", b"a\0b");
+    m.set("KAMUKKAM_STORE", b"file:///elsewhere");
+    let output = m
+        .command(&[
+            "env",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$AWKWARD\"; exit 7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stdout), AWKWARD);
+    assert_eq!(output.status.code(), Some(7));
+    let warnings = text(&output.stderr);
+    for name in ["not-a-variable", "BINARY", "KAMUKKAM_STORE"] {
+        assert!(warnings.contains(name), "{warnings}");
+    }
+    assert!(!warnings.contains("elsewhere"));
+
+    // The rest of the environment stays, and arguments are not mistaken for ours.
+    let output = m
+        .command(&[
+            "env",
+            "exec",
+            "sh",
+            "-c",
+            "echo $PLAIN $KEPT $1",
+            "x",
+            "--bundle",
+        ])
+        .env("PLAIN", "old")
+        .env("KEPT", "kept")
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stdout), "new kept --bundle\n");
+    assert_eq!(
+        m.run(&["env", "exec", "no-such-command"]).status.code(),
+        Some(127)
+    );
+    assert!(
+        m.fails(&["env", "exec", "--bundle", "nope", "true"])
+            .contains("does not exist")
+    );
+}
+
+#[test]
+fn import_reads_a_dotenv_file() {
+    let m = project();
+    m.set("KEPT", b"k");
+    m.set("CHANGED", b"old");
+    let file = m.file(".env");
+    fs::write(&file, "# local\nCHANGED=new\nexport KEY='a b'\nEMPTY=\n").unwrap();
+    let output = m.run(&["secret", "import", ".env"]);
+    let message = text(&output.stderr);
+    assert!(output.status.success(), "{message}");
+    assert!(
+        message.contains("changed  CHANGED") && message.contains("added    KEY"),
+        "{message}"
+    );
+    assert!(
+        message.contains("EMPTY is empty") && !message.contains("a b"),
+        "{message}"
+    );
+    assert!(message.contains("now at revision 3"), "{message}");
+    assert_eq!(m.ok(&["secret", "get", "KEY"]), b"a b");
+    assert_eq!(m.ok(&["secret", "get", "KEPT"]), b"k");
+
+    fs::write(&file, "GOOD=1\nhunter2\n").unwrap();
+    let message = m.fails(&["secret", "import", ".env"]);
+    assert!(
+        message.contains("line 2") && !message.contains("hunter2"),
+        "{message}"
+    );
+    assert!(m.fails(&["secret", "get", "GOOD"]).contains("has no key"));
+}
+
+/// The shells to test. bash is always there. The others are used if installed.
+fn shells() -> Vec<&'static str> {
+    ["bash", "zsh", "fish"]
+        .into_iter()
+        .filter(|shell| {
+            let found = Command::new(shell).arg("--version").output().is_ok();
+            assert!(found || *shell != "bash", "bash is needed for this test");
+            found
+        })
+        .collect()
+}
+
+impl Machine {
+    fn shell(&self, shell: &str, script: &str) -> Output {
+        let program = env!("CARGO_BIN_EXE_kamukkam");
+        let mut command = Command::new(shell);
+        // The same environment as for the command itself.
+        for (name, value) in self.command(&[]).get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+            .args(["-c", &script.replace("@BIN", program)])
+            .current_dir(self.home.path())
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn export_survives_every_shell() {
+    let m = project();
+    m.set("AWKWARD", AWKWARD.as_bytes());
+    for shell in shells() {
+        let script = match shell {
+            "fish" => "@BIN env export fish | source; printenv AWKWARD",
+            "zsh" => "eval \"$(@BIN env export zsh)\"; printenv AWKWARD",
+            _ => "eval \"$(@BIN env export)\"; printenv AWKWARD",
+        };
+        let output = m.shell(shell, script);
+        assert_eq!(
+            text(&output.stdout),
+            format!("{AWKWARD}\n"),
+            "{shell}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn the_hook_loads_and_unloads() {
+    let m = project();
+    m.set("SECRET", b"it's");
+    m.set("SHARED", b"project");
+    fs::create_dir(m.file("inside")).unwrap();
+    for shell in shells() {
+        // Runs what the hook runs before each prompt.
+        let (start, prompt) = match shell {
+            "fish" => (
+                "@BIN env hook fish | source; set -gx SHARED mine",
+                "_kamukkam_hook",
+            ),
+            "zsh" => (
+                "eval \"$(@BIN env hook zsh)\"; export SHARED=mine",
+                "_kamukkam_hook",
+            ),
+            _ => (
+                "eval \"$(@BIN env hook bash)\"; export SHARED=mine",
+                "_kamukkam_hook",
+            ),
+        };
+        let show = "echo \"[$SECRET][$SHARED]\"";
+        let script = format!(
+            "{start}
+            {prompt}; {show}
+            cd inside; {prompt}; {show}
+            cd /; {prompt}; {show}
+            {prompt}; echo \"<$KAMUKKAM_ENV>\""
+        );
+        let output = m.shell(shell, &script);
+        let message = text(&output.stderr);
+        assert_eq!(
+            text(&output.stdout),
+            "[it's][project]\n[it's][project]\n[][mine]\n<>\n",
+            "{shell}: {message}"
+        );
+        // Once on entering and once on leaving. Not at every prompt.
+        assert_eq!(
+            message.matches("loaded myapp: SECRET SHARED").count(),
+            1,
+            "{message}"
+        );
+        assert_eq!(message.matches("unloaded").count(), 1, "{message}");
+        assert!(!message.contains("it's"), "{message}");
+    }
+}
+
+#[test]
+fn the_hook_needs_approval_for_each_version_of_the_file() {
+    let m = project();
+    m.set("SECRET", b"one");
+    m.set("other/SECRET", b"two");
+    let run = |script: &str| {
+        let output = m.shell(
+            "bash",
+            &format!("eval \"$(@BIN env hook bash)\"\nH=_kamukkam_hook\n{script}"),
+        );
+        (text(&output.stdout), text(&output.stderr))
+    };
+    let show = "$H; echo \"[$SECRET]\"";
+    assert_eq!(run(show).0, "[one]\n");
+
+    // A change to the file, as could arrive with a pull, is not trusted.
+    let file = fs::read_to_string(m.file("kamukkam.toml")).unwrap();
+    fs::write(m.file("kamukkam.toml"), file.replace("myapp", "other")).unwrap();
+    let (out, message) = run(&format!("{show}; {show}"));
+    assert_eq!(out, "[]\n[]\n");
+    assert_eq!(message.matches("env allow").count(), 1, "{message}");
+    let (out, _) = run(&format!(
+        "{show}; @BIN env allow >/dev/null; {show}; @BIN env deny >/dev/null; {show}"
+    ));
+    assert_eq!(out, "[]\n[two]\n[]\n");
+
+    // New values arrive on request.
+    fs::write(m.file("kamukkam.toml"), &file).unwrap();
+    let set = "printf 1.1 | @BIN secret set SECRET --stdin 2>/dev/null";
+    let (out, _) = run(&format!("{show}; {set}; {show}; @BIN env reload; {show}"));
+    assert_eq!(out, "[one]\n[one]\n[1.1]\n");
+
+    // Damage is reported once, clears the secrets, and does not stop the shell.
+    let (out, message) = run(&format!(
+        "{show}; echo broken > kamukkam.toml; {show}; {show}"
+    ));
+    assert_eq!(out, "[1.1]\n[]\n[]\n");
+    assert_eq!(message.matches("is not valid").count(), 1, "{message}");
+}
+
+#[test]
+fn a_value_can_be_piped_in_with_a_dash() {
+    let m = project();
+    let output = m.pipe(&["secret", "set", "KEY", "-"], b"pasted");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stderr).contains("newline"));
+    assert_eq!(m.ok(&["secret", "get", "KEY"]), b"pasted");
+
+    let output = m.pipe(&["secret", "set", "KEY", "-"], b"line\n");
+    assert!(text(&output.stderr).contains("ends with a newline"));
+    assert_eq!(m.ok(&["secret", "get", "KEY"]), b"line\n");
+    let output = m.pipe(&["secret", "set", "KEY", "-"], b"-----BEGIN\nx\n");
+    assert!(!text(&output.stderr).contains("newline"));
+
+    let message = m.fails(&["secret", "set", "KEY", "hunter2"]);
+    assert!(!message.contains("hunter2"), "{message}");
+    m.fails(&["secret", "set", "KEY", "-", "--stdin"]);
+}
+
+#[test]
+fn removal_lists_everything_the_identity_could_read() {
+    let dev = project();
+    dev.set("BEFORE", b"b");
+    dev.ok(&["secret", "delete", "BEFORE"]);
+    for key in ["KEPT", "DELETED", "ROTATED"] {
+        dev.set(key, b"1");
+    }
+    let vm = dev.vm("vm");
+    dev.onboard("vm", &vm, "myapp");
+    dev.set("UNDONE", b"1");
+    dev.ok(&["secret", "rollback", "--to", "6"]);
+    dev.ok(&["secret", "delete", "DELETED"]);
+    dev.set("ROTATED", b"2");
+
+    let remove = ["identity", "remove", "--label", "vm", "--yes"];
+    let output = text(&dev.ok(&remove));
+    let (current, past) = output.split_once("no longer here").expect(&output);
+    assert!(
+        current.contains("myapp/KEPT") && current.contains("myapp/ROTATED"),
+        "{output}"
+    );
+    assert!(
+        past.contains("myapp/DELETED") && past.contains("myapp/UNDONE"),
+        "{output}"
+    );
+    assert!(!output.contains("BEFORE"), "{output}");
+
+    // Once a secret has been changed, running it again leaves it out.
+    dev.set("KEPT", b"2");
+    let output = text(&dev.ok(&remove));
+    assert!(
+        !output.contains("KEPT") && output.contains("ROTATED"),
+        "{output}"
+    );
+
+    // What each side sees from then on.
+    assert!(
+        vm.fails(&["secret", "get", "myapp/KEPT"])
+            .contains("probably removed")
+    );
+    let again = dev.add("vm", &vm.public_file(), "myapp");
+    assert!(!again.status.success());
+    assert!(
+        text(&again.stderr).contains("a new key and a new label"),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn init_on_your_own_store_makes_no_false_claims() {
+    let dev = project();
+    let init = [
+        "init", "--store", &dev.store, "--label", "dev", "--bundle", "myapp",
+    ];
+    let output = text(&dev.ok(&init));
+    assert!(output.contains("already has access"), "{output}");
+    assert!(
+        !output.contains("only way") && !output.contains("Created"),
+        "{output}"
+    );
 }
