@@ -1,7 +1,9 @@
-# Two teammates, each in their own container with their own key.
+# Two teammates, each in their own container with their own key, sharing a
+# storage bucket.
 #
-# Nothing here needs a cloud account. The `bucket` volume stands in for your
-# storage bucket, and the `project` volume for your Git repository.
+# Nothing here needs a cloud account. SeaweedFS provides the bucket, through the
+# same interface as Amazon S3. The `project` volume stands in for your Git
+# repository.
 #
 # The README explains how to use it.
 name: kamukkam-team
@@ -12,9 +14,15 @@ x-teammate: &teammate
   init: true
   entrypoint: ["sleep", "infinity"]
   working_dir: /project
+  environment: &credentials
+    # For this example only. They open the bucket, not the secrets in it.
+    AWS_ACCESS_KEY_ID: example
+    AWS_SECRET_ACCESS_KEY: example-secret
   volumes:
-    - bucket:/bucket
     - project:/project
+  depends_on:
+    bucket:
+      condition: service_healthy
 
 services:
   alice:
@@ -23,6 +31,18 @@ services:
   bob:
     <<: *teammate
     hostname: bob
+
+  bucket:
+    image: chrislusf/seaweedfs:4.59
+    environment:
+      <<: *credentials
+      S3_BUCKET: acme-secrets
+    volumes:
+      - bucket:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      retries: 30
 
 volumes:
   bucket:

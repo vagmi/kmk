@@ -16,8 +16,9 @@ use crate::{Error, Result};
 /// Where a store is: `gs://bucket/prefix`, `s3://bucket/prefix` or
 /// `file:///directory`.
 ///
-/// S3 URLs can end with `?region=...`, and with `?endpoint=http://host:port` for
-/// other servers that speak S3. That keeps everything a team shares in one place.
+/// S3 stores can also have a region, and an endpoint for other servers that speak
+/// S3. Files keep these as separate settings. Where there is only room for one
+/// value, they follow the URL: `s3://bucket/prefix?endpoint=http://host:port`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreUrl {
     text: String,
@@ -42,8 +43,51 @@ enum Location {
 }
 
 impl StoreUrl {
+    /// Everything about the store in one value, which can be parsed again.
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// Combines settings that are kept separately.
+    pub fn from_parts(url: &str, endpoint: Option<&str>, region: Option<&str>) -> Result<Self> {
+        if endpoint.is_none() && region.is_none() {
+            return url.parse();
+        }
+        let invalid = |reason| Error::InvalidStoreUrl {
+            url: url.to_owned(),
+            reason,
+        };
+        if !url.starts_with("s3://") || url.contains('?') {
+            return Err(invalid(
+                "an endpoint and a region can only go with a plain s3:// URL",
+            ));
+        }
+        let mut options = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in [("endpoint", endpoint), ("region", region)] {
+            if let Some(value) = value {
+                options.append_pair(name, value);
+            }
+        }
+        format!("{url}?{}", options.finish()).parse()
+    }
+
+    /// The URL without its options.
+    pub fn url(&self) -> &str {
+        self.text.split('?').next().unwrap_or_default()
+    }
+
+    pub fn endpoint(&self) -> Option<&str> {
+        match &self.location {
+            Location::S3 { endpoint, .. } => endpoint.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        match &self.location {
+            Location::S3 { region, .. } => region.as_deref(),
+            _ => None,
+        }
     }
 
     /// Names the location, without details that only affect how to reach it.
@@ -241,7 +285,13 @@ impl FromStr for StoreUrl {
 fn parse_endpoint(value: &str) -> Option<String> {
     let url = Url::parse(value).ok()?;
     let plain = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
+        // Others, such as &, would be read differently as part of a store URL.
+        && url.host_str().is_some_and(|host| {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:[]".contains(&b))
+        })
         && url.path() == "/"
         && url.query().is_none()
         && url.fragment().is_none()
@@ -250,9 +300,14 @@ fn parse_endpoint(value: &str) -> Option<String> {
     plain.then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
+/// For people. Use [`StoreUrl::as_str`] to save it.
 impl fmt::Display for StoreUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
+        f.write_str(self.url())?;
+        if let Some(endpoint) = self.endpoint() {
+            write!(f, " at {endpoint}")?;
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +336,31 @@ mod tests {
             let url: StoreUrl = given.parse().unwrap();
             assert_eq!(url.as_str(), expected);
             assert_eq!(url.as_str().parse::<StoreUrl>().unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn separate_settings_make_the_same_store() {
+        let parts = StoreUrl::from_parts("s3://b/a", Some("http://h:1/"), Some("x")).unwrap();
+        assert_eq!(parts.as_str(), "s3://b/a?endpoint=http://h:1&region=x");
+        assert_eq!(parts.url(), "s3://b/a");
+        assert_eq!(parts.endpoint(), Some("http://h:1"));
+        assert_eq!(parts.region(), Some("x"));
+        assert_eq!(parts.to_string(), "s3://b/a at http://h:1");
+        assert_eq!(
+            StoreUrl::from_parts("gs://b", None, None).unwrap().url(),
+            "gs://b"
+        );
+        for (url, endpoint) in [
+            ("gs://b/a", "http://h"),
+            ("s3://b/a?region=x", "http://h"),
+            ("s3://b/a", "http://h&region=y"),
+            ("s3://b/a", "h:1"),
+        ] {
+            assert!(
+                StoreUrl::from_parts(url, Some(endpoint), None).is_err(),
+                "{endpoint}"
+            );
         }
     }
 

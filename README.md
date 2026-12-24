@@ -12,39 +12,61 @@ kamukkam env exec docker compose up
 
 No `.env` file to ask for, and none to leak.
 
-> kamukkam is new and has not had an independent security review. Stores can be in Google Cloud Storage or a local folder. S3 is planned.
+> kamukkam is new and has not had an independent security review. Secrets can be kept in Google Cloud Storage, or in anything that works like Amazon S3.
 
-**Contents:** [Try it](#try-it-with-two-containers) · [Install](#install) · [Set up a project](#set-up-a-project) · [Join a project](#join-a-project) · [Everyday use](#everyday-use) · [When someone leaves](#when-someone-leaves) · [Troubleshooting](#troubleshooting)
+**Contents:** [Try it](#try-it-with-two-containers) · [Install](#install) · [Set up a project](#set-up-a-project) · [Join a project](#join-a-project) · [Amazon S3 and local buckets](#amazon-s3-and-local-buckets) · [Everyday use](#everyday-use) · [When someone leaves](#when-someone-leaves) · [Troubleshooting](#troubleshooting)
 
 ## Try it with two containers
 
-The quickest way to see how it works is to play both sides. This starts two containers, one for Alice and one for Bob. You need Docker and a copy of this repository, but no cloud account.
+The quickest way to see how it works is to play both sides. This starts one container for Alice, one for Bob, and one with a storage bucket for them to share. You need Docker and a copy of this repository, but no cloud account.
 
 ```bash
 cd examples/team
 docker compose up --build --detach
 ```
 
-The first build takes a few minutes. Then open two terminals in that folder, one for each person. Both start in the same shared folder, which stands in for your Git repository.
+The first build takes a few minutes. Then open two terminals in that folder, one for each person. Both start in `/project`, a folder the two containers share. It stands in for your Git repository: a file one of them creates there is one the other would get with `git pull`.
 
 ```bash
 docker compose exec alice bash     # terminal 1
-docker compose exec bob bash     # terminal 2
+docker compose exec bob bash       # terminal 2
 ```
 
-**1. Alice** sets up the project and adds a secret:
+**1. Alice** sets up the project:
 
 ```bash
-kamukkam init --store file:///bucket --label alice --bundle myapp
+kamukkam init --label alice --bundle myapp \
+  --store s3://acme-secrets/dev --endpoint http://bucket:8333
+```
+
+This creates her key, and a `kamukkam.toml` that says where the secrets are:
+
+```toml
+store = "s3://acme-secrets/dev"
+endpoint = "http://bucket:8333"
+bundle = "myapp"
+```
+
+Then she adds a secret:
+
+```bash
 kamukkam secret set DATABASE_URL
 ```
 
 It asks for the value twice and does not show it. Type or paste anything you like.
 
-**2. Bob** tries to use it, but this machine has no identity yet. He creates his own key and saves the public half in the shared folder:
+In a real project, she would now commit `kamukkam.toml` and push it.
+
+**2. Bob** already has the file, because the folder is shared. In a real project, he would get it by cloning or pulling:
 
 ```bash
-kamukkam env exec printenv DATABASE_URL
+cat kamukkam.toml
+```
+
+That tells kamukkam where the secrets are, but he cannot read them yet. He creates his own key and saves the public half where Alice can find it:
+
+```bash
+kamukkam env exec printenv DATABASE_URL     # fails, because he has no key yet
 kamukkam identity keygen --label bob
 kamukkam identity show --public > bob.pub
 ```
@@ -62,11 +84,13 @@ kamukkam identity trust <code>
 kamukkam env exec printenv DATABASE_URL
 ```
 
+Bob never typed the bucket's address. It came from `kamukkam.toml`.
+
 To clean up, leave both containers and run `docker compose down --volumes`.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.89 or later, on macOS or Linux. From a copy of this repository:
+You need [Rust](https://rustup.rs) 1.95 or later, on macOS or Linux. From a copy of this repository:
 
 ```bash
 cargo install --locked --path crates/kamukkam-cli
@@ -74,7 +98,7 @@ cargo install --locked --path crates/kamukkam-cli
 
 ## Set up a project
 
-One person does this once.
+One person does this once. These steps use Google Cloud. For S3 or a bucket on your own machine, only the first two steps differ: see [Amazon S3 and local buckets](#amazon-s3-and-local-buckets).
 
 **1. Create a bucket** and sign in to Google Cloud on your machine:
 
@@ -87,7 +111,7 @@ gcloud auth application-default login
 **2. Set up kamukkam** in your project's folder:
 
 ```bash
-kamukkam init --store gs://acme-secrets/dev --label alice --bundle myapp
+kamukkam init --label alice --bundle myapp --store gs://acme-secrets/dev
 ```
 
 This creates your key, which stays on your machine, and a small `kamukkam.toml`:
@@ -97,7 +121,7 @@ store = "gs://acme-secrets/dev"
 bundle = "myapp"
 ```
 
-A *bundle* is a set of secrets that belong together, usually one for each application. The file holds no secrets.
+A *bundle* is a set of secrets that belong together, usually one for each application. The file holds no secrets. You can also write it yourself first, and then run `kamukkam init --label alice`.
 
 **3. Bring in your existing `.env`**, or add secrets one at a time:
 
@@ -126,7 +150,7 @@ Move `recovery.key` somewhere safe and offline, together with the trust code tha
 
 You need the repository, kamukkam installed, and a teammate who has access and can also change who can use the bucket.
 
-**1. You** create your key, in the project's folder, and send `bob.pub` to your teammate. It is not secret, so chat or email is fine.
+**1. You** clone the repository, or pull the latest changes, so that you have its `kamukkam.toml`. In that folder, create your key and send `bob.pub` to your teammate. It is not secret, so chat or email is fine.
 
 ```bash
 kamukkam identity keygen --label bob
@@ -160,6 +184,41 @@ kamukkam identity trust <code>
 That is all. Try `kamukkam secret list`.
 
 You only need one key. To join a project with a different store, skip `keygen`, send the same public identity, and enter the trust code for that store.
+
+## Amazon S3 and local buckets
+
+Only `kamukkam.toml` differs. Write it as shown here, then run `kamukkam init --label alice`.
+
+**Amazon S3.** Create a private bucket, and give its region:
+
+```toml
+store = "s3://acme-secrets/dev"
+region = "eu-west-1"
+bundle = "myapp"
+```
+
+kamukkam finds your AWS sign-in the usual way: `AWS_PROFILE`, `aws sso login`, environment variables, or the role of the machine. Everyone needs `s3:ListBucket`, `s3:GetObject` and `s3:PutObject` on the bucket.
+
+**A bucket on your own machine or network.** Servers such as [SeaweedFS](https://github.com/seaweedfs/seaweedfs) work the same way. Start one:
+
+```bash
+docker run --detach --name secrets-bucket \
+  --publish 127.0.0.1:8333:8333 --volume secrets-bucket:/data \
+  --env AWS_ACCESS_KEY_ID=dev --env AWS_SECRET_ACCESS_KEY=dev-secret \
+  --env S3_BUCKET=acme-secrets chrislusf/seaweedfs:4.59
+
+export AWS_ACCESS_KEY_ID=dev AWS_SECRET_ACCESS_KEY=dev-secret
+```
+
+Then give its address as the `endpoint`:
+
+```toml
+store = "s3://acme-secrets/dev"
+endpoint = "http://localhost:8333"
+bundle = "myapp"
+```
+
+`init` checks that the server supports what kamukkam needs to keep simultaneous changes safe, and refuses to use one that does not.
 
 ## Everyday use
 
@@ -288,7 +347,7 @@ This laptop now trusts the store, so you can go straight to `kamukkam secret lis
 |---|---|
 | `this machine does not know which registry to trust` | Enter the code from your teammate with `kamukkam identity trust <code>`. |
 | `this identity cannot decrypt ...` | Ask someone with access to run `kamukkam identity add` for you, with a scope that includes this bundle. |
-| `Access denied` | This is Google Cloud, not kamukkam. Check your access to the bucket, and that you ran `gcloud auth application-default login`. |
+| `Access denied` or `no credentials found` | This is about the bucket, not kamukkam. Check your access to it, and that you are signed in to Google Cloud or AWS. |
 | `... is not allowed yet` | Check `kamukkam.toml`, then run `kamukkam env allow`. |
 | Your app still has an old value | Restart it. With the shell hook, run `kamukkam env reload` first. |
 | `the trust code does not match this store` | Each store has its own code. Ask for the one for this project. |

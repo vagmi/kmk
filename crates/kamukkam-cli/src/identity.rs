@@ -31,7 +31,7 @@ pub async fn run(command: IdentityCommand) -> Result<ExitCode> {
             output: Some(output),
             ..
         } => keygen_to(label, &output),
-        IdentityCommand::Keygen { label, store, .. } => keygen_here(label, store),
+        IdentityCommand::Keygen { label, store, .. } => keygen_here(label, store.url()?),
         IdentityCommand::Show { public } => show(public).await,
         IdentityCommand::Trust { code } => trust(code).await,
         IdentityCommand::List => list().await,

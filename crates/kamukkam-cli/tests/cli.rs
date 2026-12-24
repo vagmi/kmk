@@ -796,10 +796,12 @@ fn project() -> Machine {
 fn a_project_file_supplies_the_store_and_bundle() {
     let m = project();
     let written = fs::read_to_string(m.file("kamukkam.toml")).unwrap();
-    assert_eq!(
-        written,
-        format!("store = \"{}\"\nbundle = \"myapp\"\n", m.store)
-    );
+    let url: StoreUrl = m.store.parse().unwrap();
+    let endpoint = url
+        .endpoint()
+        .map_or(String::new(), |e| format!("endpoint = \"{e}\"\n"));
+    let expected = format!("store = \"{}\"\n{endpoint}bundle = \"myapp\"\n", url.url());
+    assert_eq!(written, expected);
     m.set("API_KEY", b"1");
     assert_eq!(m.ok(&["secret", "get", "API_KEY"]), b"1");
     assert_eq!(m.ok(&["secret", "get", "myapp/API_KEY"]), b"1");
@@ -1158,4 +1160,53 @@ fn init_on_your_own_store_makes_no_false_claims() {
         !output.contains("only way") && !output.contains("Created"),
         "{output}"
     );
+}
+
+#[test]
+fn init_shows_the_file_it_creates_or_uses_the_one_there() {
+    let m = Machine::new();
+    let url: StoreUrl = m.store.parse().unwrap();
+    assert!(
+        m.fails(&["init", "--label", "dev"])
+            .contains("--store and --bundle")
+    );
+    let mut args = vec![
+        "init",
+        "--label",
+        "dev",
+        "--bundle",
+        "myapp",
+        "--store",
+        url.url(),
+    ];
+    if let Some(endpoint) = url.endpoint() {
+        args.extend(["--endpoint", endpoint]);
+    }
+    let shown = text(&m.ok(&args));
+    let written = fs::read_to_string(m.file("kamukkam.toml")).unwrap();
+    for line in written.lines() {
+        assert!(shown.contains(&format!("\n  {line}\n")), "{shown}");
+    }
+
+    // A file written by hand is enough.
+    let other = Machine::new();
+    let url: StoreUrl = other.store.parse().unwrap();
+    let store = written.lines().next().unwrap();
+    let hand = written.replace(store, &format!("store = \"{}\"", url.url()));
+    fs::write(other.file("kamukkam.toml"), format!("# ours\n{hand}")).unwrap();
+    let shown = text(&other.ok(&["init", "--label", "dev"]));
+    assert!(
+        shown.contains("Created a store") && !shown.contains("bundle ="),
+        "{shown}"
+    );
+    other.set("KEY", b"1");
+    assert_eq!(other.ok(&["env", "exec", "printenv", "KEY"]), b"1\n");
+    // The machine's own settings are complete too, away from the project.
+    let away = other
+        .command(&["secret", "get", "myapp/KEY"])
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert_eq!(away.stdout, b"1");
+    m.fails(&["init", "--label", "dev", "--endpoint", "http://localhost:1"]);
 }

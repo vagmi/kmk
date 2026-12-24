@@ -3,7 +3,7 @@
 **Status:** Draft
 **Language:** Rust (single binary)
 **Runs on:** Linux hosts with rootless Podman and systemd Quadlets; developer machines on macOS and Linux
-**First target:** GCS and GCE, followed by S3 and EC2
+**First target:** GCS and GCE. S3 works with SeaweedFS, and AWS itself is still to be tested
 
 ## 1. Overview
 
@@ -321,7 +321,7 @@ The object store decides who can write. Because revisions are never overwritten,
 
 | Command | Purpose |
 |---|---|
-| `kamukkam init --store <url> --label <name> [--bundle <bundle>]` | Create a new store and its first identity, and optionally a project file |
+| `kamukkam init --label <name> [--store <url>] [--endpoint <url>] [--region <region>] [--bundle <bundle>]` | Create a new store and its first identity. With `--bundle`, also create `kamukkam.toml` and show it. Without `--store`, use the `kamukkam.toml` that is there |
 | `kamukkam status` | Check the store, local identity, cache and recipient drift |
 
 ### Identities
@@ -507,7 +507,7 @@ This is how Podman secrets work, and v1 accepts it. kamukkam's responsibility en
 
 The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, but never plaintext. It can be deleted safely. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
 
-The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/stores/<id>/seen.json`, with one directory for each store URL. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
+The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/stores/<id>/seen.json`, with one directory for each store. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
 
 A removed host can still decrypt what is in its cache.
 
@@ -548,7 +548,8 @@ failure_backoff = "30s"
 - The store comes from `KAMUKKAM_STORE`, then the project's `kamukkam.toml`, then this file.
 - `KAMUKKAM_STORE` and `KAMUKKAM_IDENTITY_FILE` override the file. `KAMUKKAM_CONFIG` chooses another file. With the first two set, no file is needed.
 - `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are respected, on macOS as well as Linux.
-- Store URLs can be `gs://`, `s3://` or `file://`.
+- Store URLs can be `gs://bucket/prefix`, `s3://bucket/prefix` or `file:///directory`.
+- S3 stores can also have a `region`, and an `endpoint` for other servers that speak S3. Both are separate settings here and in `kamukkam.toml`. In `KAMUKKAM_STORE` they follow the URL, as in `s3://bucket/prefix?endpoint=http://host:port&region=<region>`. `AWS_ENDPOINT_URL` is ignored. The endpoint is part of a store's identity for local trust, and the region is not.
 - Cloud credentials are never stored in this file.
 - On GCS, developers use Application Default Credentials and VMs use their attached service account. `object_store` supports both.
 - On S3, credentials come from the standard AWS chain: environment variables, local profiles (`AWS_PROFILE`), SSO and instance roles. `object_store` does not read AWS profiles itself, so the `aws-config` crate resolves credentials and passes them in through `AmazonS3Builder::with_credentials`.
@@ -623,6 +624,14 @@ Project files, `env` commands, `.env` import, the README, a container image, and
 
 **Done when:** someone new can follow the README from start to finish without help.
 
+### M3.6: S3 interface (done, 2026-12-24)
+
+S3 URLs, the AWS credential chain, and an example that uses SeaweedFS as its bucket. The command line tests pass against SeaweedFS 4.59, including simultaneous writers and credentials from a profile:
+
+```bash
+KAMUKKAM_TEST_STORE='s3://bucket/prefix?endpoint=http://localhost:8333' cargo test -p kamukkam-cli
+```
+
 ### M4: Hosts
 
 `podman` commands, cache and systemd units.
@@ -631,7 +640,7 @@ Project files, `env` commands, `.env` import, the README, a container image, and
 
 ### M5: AWS
 
-S3 and EC2, including the create-only bucket policy, local AWS profiles and instance roles.
+Amazon S3 itself and EC2: the create-only bucket policy, SSO and instance roles.
 
 **Done when:** the M2 to M4 checks pass on AWS.
 

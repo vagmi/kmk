@@ -24,6 +24,10 @@ pub struct Project {
 #[serde(deny_unknown_fields)]
 struct Contents {
     store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
     bundle: BundleName,
 }
 
@@ -49,7 +53,12 @@ impl Project {
         let contents: Contents = toml::from_str(&text).with_context(invalid)?;
         Ok(Some(Self {
             path: path.to_owned(),
-            store: contents.store.parse().with_context(invalid)?,
+            store: StoreUrl::from_parts(
+                &contents.store,
+                contents.endpoint.as_deref(),
+                contents.region.as_deref(),
+            )
+            .with_context(invalid)?,
             bundle: contents.bundle,
             text,
         }))
@@ -69,7 +78,9 @@ impl Project {
         Ok(Self {
             path,
             text: toml::to_string(&Contents {
-                store: store.to_string(),
+                store: store.url().to_owned(),
+                endpoint: store.endpoint().map(str::to_owned),
+                region: store.region().map(str::to_owned),
                 bundle: bundle.clone(),
             })?,
             store: store.clone(),
@@ -77,12 +88,14 @@ impl Project {
         })
     }
 
-    pub fn write(&self) -> Result<()> {
-        if !self.path.exists() {
-            fs::write(&self.path, &self.text)
-                .with_context(|| format!("cannot write {}", self.path.display()))?;
+    /// Creates the file unless it is already there. Returns whether it did.
+    pub fn write(&self) -> Result<bool> {
+        if self.path.exists() {
+            return Ok(false);
         }
-        Ok(())
+        fs::write(&self.path, &self.text)
+            .with_context(|| format!("cannot write {}", self.path.display()))?;
+        Ok(true)
     }
 }
 

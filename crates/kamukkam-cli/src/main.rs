@@ -17,7 +17,7 @@ use kamukkam_core::{Anchor, BundleName, Error, KeyName, Label, Revision, Scope, 
 
 /// Encrypted secrets on object storage, shared by a team and its servers.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "kamukkam", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -27,9 +27,8 @@ struct Cli {
 enum Command {
     /// Create a new store, with this machine as its first identity
     Init {
-        /// Where to keep the secrets, such as gs://bucket/prefix
-        #[arg(long)]
-        store: StoreUrl,
+        #[command(flatten)]
+        store: StoreArgs,
         /// A name for this machine's identity
         #[arg(long)]
         label: Label,
@@ -50,6 +49,30 @@ enum Command {
     Secret(SecretCommand),
 }
 
+/// Which store to use. A kamukkam.toml in the project can say this instead.
+#[derive(Args)]
+struct StoreArgs {
+    /// Where the secrets are, such as gs://bucket/prefix or s3://bucket/prefix.
+    /// Taken from kamukkam.toml by default
+    #[arg(long, value_name = "URL")]
+    store: Option<String>,
+    /// The server to use instead of Amazon S3, such as http://localhost:8333
+    #[arg(long, value_name = "URL", requires = "store")]
+    endpoint: Option<String>,
+    /// The region of an S3 bucket
+    #[arg(long, requires = "store")]
+    region: Option<String>,
+}
+
+impl StoreArgs {
+    fn url(&self) -> kamukkam_core::Result<Option<StoreUrl>> {
+        self.store
+            .as_ref()
+            .map(|url| StoreUrl::from_parts(url, self.endpoint.as_deref(), self.region.as_deref()))
+            .transpose()
+    }
+}
+
 #[derive(Subcommand)]
 enum IdentityCommand {
     /// Create a key for this machine, or into a file. Does not contact the store
@@ -57,9 +80,8 @@ enum IdentityCommand {
         /// A name for the identity
         #[arg(long)]
         label: Label,
-        /// The store this machine will use. Taken from kamukkam.toml by default
-        #[arg(long)]
-        store: Option<StoreUrl>,
+        #[command(flatten)]
+        store: StoreArgs,
         /// Write the key to this file instead, such as for a recovery key
         #[arg(long, value_name = "PATH", conflicts_with = "store")]
         output: Option<PathBuf>,
@@ -282,7 +304,7 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
             store,
             label,
             bundle,
-        } => setup::init(store, label, bundle).await,
+        } => setup::init(store.url()?, label, bundle).await,
         Command::Status => setup::status().await,
         Command::Env(command) => environment::run(command).await,
         Command::Identity(command) => identity::run(command).await,

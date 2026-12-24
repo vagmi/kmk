@@ -10,21 +10,36 @@ use crate::{
     project::Project,
 };
 
-pub async fn init(store: StoreUrl, label: Label, bundle: Option<BundleName>) -> Result<ExitCode> {
-    let project = bundle
-        .map(|bundle| Project::prepare(&store, &bundle))
-        .transpose()?;
+pub async fn init(
+    store: Option<StoreUrl>,
+    label: Label,
+    bundle: Option<BundleName>,
+) -> Result<ExitCode> {
+    let (store, project) = match (store, bundle) {
+        (Some(store), Some(bundle)) => {
+            let project = Project::prepare(&store, &bundle)?;
+            (store, Some(project))
+        }
+        (Some(store), None) => (store, None),
+        (None, None) => match Project::find()? {
+            Some(project) => (project.store.clone(), Some(project)),
+            None => {
+                bail!("there is no kamukkam.toml here; pass --store and --bundle to create one")
+            }
+        },
+        (None, Some(_)) => bail!("--bundle also needs --store"),
+    };
     let locations = Locations::find()?;
     let existing = locations.load()?;
     // A project names its own store, so this machine's settings can stay as they are.
     if project.is_none()
         && let Some(config) = &existing
-        && config.store.parse::<StoreUrl>().ok().as_ref() != Some(&store)
+        && config.store().ok().as_ref() != Some(&store)
     {
         bail!(
             "{} is already set up for {}; pass --bundle to create a project with its own store",
             locations.config.display(),
-            config.store
+            config.store()?
         );
     }
 
@@ -64,8 +79,9 @@ pub async fn init(store: StoreUrl, label: Label, bundle: Option<BundleName>) -> 
         let settings = config::settings(&store, &label, &path)?;
         config::write_config(&locations.config, &settings)?;
     }
+    let mut project_created = false;
     if let Some(project) = &project {
-        project.write()?;
+        project_created = project.write()?;
         // Whoever creates a project does not need to be asked about it.
         environment::allow_project(&locations, project)?;
     }
@@ -81,6 +97,14 @@ pub async fn init(store: StoreUrl, label: Label, bundle: Option<BundleName>) -> 
     println!("Configuration: {}", locations.config.display());
     if let Some(project) = &project {
         println!("Project:       {}", project.path.display());
+        if project_created {
+            println!();
+            println!("It says where the secrets are, and is meant to be committed:");
+            println!();
+            for line in project.text.lines() {
+                println!("  {line}");
+            }
+        }
     }
     if created {
         println!();

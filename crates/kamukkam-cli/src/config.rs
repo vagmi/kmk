@@ -18,9 +18,23 @@ use crate::project::Project;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub store: String,
+    store: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
     pub label: Label,
     pub identity_file: String,
+}
+
+impl Config {
+    pub fn store(&self) -> kamukkam_core::Result<StoreUrl> {
+        StoreUrl::from_parts(
+            &self.store,
+            self.endpoint.as_deref(),
+            self.region.as_deref(),
+        )
+    }
 }
 
 /// Where this command keeps its files, after environment overrides.
@@ -91,7 +105,7 @@ impl Locations {
         let directory = self.state.join("stores").join(name);
         create_private_directory(&directory)?;
         // For people. Nothing reads it.
-        let _ = fs::write(directory.join("url"), format!("{store}\n"));
+        let _ = fs::write(directory.join("url"), format!("{}\n", store.as_str()));
         Ok(FileWitness::new(directory.join("seen.json")))
     }
 
@@ -138,7 +152,7 @@ pub async fn session() -> Result<Session> {
     } else if let Some(project) = Project::find()? {
         (project.store, StoreSource::Project(project.path))
     } else {
-        let store = config.as_ref().with_context(missing)?.store.parse()?;
+        let store = config.as_ref().with_context(missing)?.store()?;
         (store, StoreSource::Settings)
     };
     // With both overrides, no configuration is needed. That is how a recovery
@@ -224,7 +238,9 @@ pub fn write_public(key_path: &Path, key: &IdentityKey) -> Result<PathBuf> {
 /// Settings for a key file at `path`.
 pub fn settings(store: &StoreUrl, label: &Label, path: &Path) -> Result<Config> {
     Ok(Config {
-        store: store.to_string(),
+        store: store.url().to_owned(),
+        endpoint: store.endpoint().map(str::to_owned),
+        region: store.region().map(str::to_owned),
         label: label.clone(),
         identity_file: std::path::absolute(path)?
             .to_str()
