@@ -11,6 +11,8 @@ pub enum Error {
         value: String,
         expected: &'static str,
     },
+    #[error("invalid store URL {url:?}: {reason}")]
+    InvalidStoreUrl { url: String, reason: &'static str },
     #[error("invalid revision {0}")]
     InvalidRevision(String),
     #[error("{0} has no revisions left")]
@@ -38,6 +40,8 @@ pub enum Error {
     CreateIfAbsentUnsupported,
     #[error("bundle {0} does not exist")]
     BundleNotFound(BundleName),
+    #[error("{stream} has no revision {revision}")]
+    RevisionNotFound { stream: Stream, revision: Revision },
     #[error("bundle {bundle} has no key {key}")]
     KeyNotFound { bundle: BundleName, key: KeyName },
 

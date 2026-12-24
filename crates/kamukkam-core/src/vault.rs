@@ -112,6 +112,10 @@ impl Vault {
         }
     }
 
+    pub fn public(&self) -> &PublicIdentity {
+        &self.public
+    }
+
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
@@ -329,6 +333,21 @@ impl Vault {
             self.retry.wait(attempt).await;
         }
         Err(self.too_many_conflicts(Stream::Bundle(name.clone())))
+    }
+
+    /// Encrypts a bundle to exactly the identities the registry says should have it.
+    pub async fn reencrypt_bundle(&self, name: &BundleName) -> Result<WriteOutcome> {
+        // Bundles are never deleted, so this cannot go stale before the write.
+        if self
+            .log
+            .latest(&Stream::Bundle(name.clone()))
+            .await?
+            .is_none()
+        {
+            return Err(Error::BundleNotFound(name.clone()));
+        }
+        self.update_bundle(name, &NewRecipients::AllowAny, |_| Ok(()))
+            .await
     }
 
     /// Writes the contents of an earlier revision as the next one.

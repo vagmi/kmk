@@ -138,7 +138,15 @@ impl RevisionLog {
 
     /// Fetches a revision. The caller must validate it, then call [`Self::accept`].
     pub async fn read(&self, stream: &Stream, revision: Revision) -> Result<Bytes> {
-        let bytes = self.fetch(&self.path(stream, revision)).await?;
+        let bytes = match self.fetch(&self.path(stream, revision)).await {
+            Err(Error::Store(StoreError::NotFound { .. })) => {
+                return Err(Error::RevisionNotFound {
+                    stream: stream.clone(),
+                    revision,
+                });
+            }
+            result => result?,
+        };
         if let Some(seen) = self.witness.get(stream)?
             && seen.revision == revision
             && seen.hash != sha256(&bytes)

@@ -11,6 +11,7 @@
 //! [`Vault`] is the entry point.
 
 mod anchor;
+mod backend;
 mod crypto;
 mod error;
 #[cfg(test)]
@@ -25,11 +26,12 @@ mod witness;
 
 pub use age::secrecy;
 pub use anchor::Anchor;
+pub use backend::StoreUrl;
 pub use crypto::{Fingerprint, IdentityKey, PublicIdentity, PublicKey, VerifyingKey};
 pub use error::{Error, Result};
 pub use log::RevisionInfo;
 pub use model::{
-    Bundle, FORMAT, IdentityEntry, IdentityStatus, RecipientRef, Registry, Scope, Secrets,
+    Bundle, Drift, FORMAT, IdentityEntry, IdentityStatus, RecipientRef, Registry, Scope, Secrets,
 };
 pub use name::{BundleName, KeyName, Label};
 pub use revision::{Revision, Stream};

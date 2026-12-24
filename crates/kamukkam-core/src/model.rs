@@ -152,6 +152,18 @@ impl Scope {
     }
 }
 
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::All => f.write_str("*"),
+            Self::Bundles(names) => {
+                let names: Vec<&str> = names.iter().map(BundleName::as_str).collect();
+                f.write_str(&names.join(","))
+            }
+        }
+    }
+}
+
 impl Serialize for Scope {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -196,7 +208,8 @@ impl Registry {
             .collect()
     }
 
-    pub(crate) fn find_active(&self, key: &PublicIdentity) -> Result<(&Label, &IdentityEntry)> {
+    /// The entry for this identity, if it is active.
+    pub fn find_active(&self, key: &PublicIdentity) -> Result<(&Label, &IdentityEntry)> {
         self.active()
             .find(|(_, entry)| entry.identity() == *key)
             .ok_or(Error::NotActive)
@@ -377,6 +390,30 @@ pub(crate) fn sign<T: Payload>(payload: &T, key: &IdentityKey) -> Result<Zeroizi
 }
 
 impl Bundle {
+    pub fn drift(&self, registry: &Registry) -> Drift {
+        let wanted = registry.recipients_of(&self.bundle);
+        Drift {
+            missing: wanted
+                .iter()
+                .filter(|(_, key)| {
+                    let fingerprint = key.fingerprint();
+                    !self.recipients.iter().any(|r| r.fingerprint == fingerprint)
+                })
+                .map(|(label, _)| label.clone())
+                .collect(),
+            extra: self
+                .recipients
+                .iter()
+                .filter(|r| {
+                    !wanted
+                        .values()
+                        .any(|key| key.fingerprint() == r.fingerprint)
+                })
+                .map(|r| r.label.clone())
+                .collect(),
+        }
+    }
+
     /// Checks a bundle's signature, and that its signer was allowed to write it.
     pub(crate) fn check_signer(signed: &Signed<Self>, registry: &Registry) -> Result<()> {
         let bundle = &signed.payload;
@@ -400,6 +437,21 @@ impl Bundle {
             return Err(untrusted(format!("{signer} was not allowed to write it")));
         }
         Ok(())
+    }
+}
+
+/// How a bundle's readers differ from what the registry says they should be.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drift {
+    /// Should be able to read the bundle, but cannot yet.
+    pub missing: Vec<Label>,
+    /// Can still read the bundle, but should not.
+    pub extra: Vec<Label>,
+}
+
+impl Drift {
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty()
     }
 }
 
