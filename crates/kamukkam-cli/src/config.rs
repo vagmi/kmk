@@ -36,6 +36,13 @@ fn home() -> Result<PathBuf> {
     non_empty("HOME").context("HOME is not set")
 }
 
+fn expand_home(path: &str) -> Result<PathBuf> {
+    match path.strip_prefix("~/") {
+        Some(rest) => Ok(home()?.join(rest)),
+        None => Ok(PathBuf::from(path)),
+    }
+}
+
 impl Locations {
     pub fn find() -> Result<Self> {
         let base = |name, fallback: &str| -> Result<PathBuf> {
@@ -73,16 +80,6 @@ impl Locations {
             .unwrap_or_else(|| self.config.with_file_name("identity.key"))
     }
 
-    pub fn identity_file(&self, config: &Config) -> Result<PathBuf> {
-        if let Some(path) = &self.identity_override {
-            return Ok(path.clone());
-        }
-        match config.identity_file.strip_prefix("~/") {
-            Some(rest) => Ok(home()?.join(rest)),
-            None => Ok(PathBuf::from(&config.identity_file)),
-        }
-    }
-
     /// The record of trusted revisions. Each store has its own.
     fn witness(&self, store: &StoreUrl) -> Result<FileWitness> {
         let name: String = Sha256::digest(store.as_str())[..16]
@@ -111,18 +108,24 @@ pub struct Session {
 
 pub fn session() -> Result<Session> {
     let locations = Locations::find()?;
-    let config = locations.load()?.with_context(|| {
+    let config = locations.load()?;
+    let missing = || {
         format!(
-            "{} does not exist; run `kamukkam init` first",
+            "{} does not exist; run `kamukkam init` or `kamukkam identity keygen` first",
             locations.config.display()
         )
-    })?;
-    let store = env::var("KAMUKKAM_STORE")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.store.clone())
-        .parse()?;
-    let path = locations.identity_file(&config)?;
+    };
+    let store = match env::var("KAMUKKAM_STORE").ok().filter(|v| !v.is_empty()) {
+        Some(store) => store,
+        None => config.as_ref().with_context(missing)?.store.clone(),
+    }
+    .parse()?;
+    // With both overrides, no configuration is needed. That is how a recovery
+    // key is used on a new machine.
+    let path = match (&locations.identity_override, &config) {
+        (Some(path), _) => path.clone(),
+        (None, config) => expand_home(&config.as_ref().with_context(missing)?.identity_file)?,
+    };
     let key = read_identity(&path)?
         .with_context(|| format!("the identity file {} does not exist", path.display()))?;
     Ok(Session {
@@ -184,6 +187,28 @@ pub fn write_identity(path: &Path, key: &IdentityKey) -> Result<()> {
     writeln!(file, "{}", key.to_secret_string().expose_secret())?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Writes the public identity beside its private key.
+pub fn write_public(key_path: &Path, key: &IdentityKey) -> Result<PathBuf> {
+    let mut path = key_path.as_os_str().to_owned();
+    path.push(".pub");
+    let path = PathBuf::from(path);
+    fs::write(&path, format!("{}\n", key.public()))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
+}
+
+/// Settings for a key file at `path`.
+pub fn settings(store: &StoreUrl, label: &Label, path: &Path) -> Result<Config> {
+    Ok(Config {
+        store: store.to_string(),
+        label: label.clone(),
+        identity_file: std::path::absolute(path)?
+            .to_str()
+            .context("the identity file path is not valid text")?
+            .to_owned(),
+    })
 }
 
 pub fn write_config(path: &Path, config: &Config) -> Result<()> {

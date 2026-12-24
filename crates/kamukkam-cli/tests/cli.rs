@@ -2,7 +2,11 @@
 //!
 //! The store is a temporary directory, unless `KAMUKKAM_TEST_STORE` holds the
 //! URL of an empty location such as `gs://bucket/prefix`. Each test then uses
-//! its own prefix below it. Nothing is deleted afterwards.
+//! its own prefix below it. Nothing in a
+//! bucket is deleted afterwards.
+//!
+//! `KAMUKKAM_TEST_READER_CREDENTIALS` can then name a Google credentials file
+//! with read-only access, to use on the machines that stand in for VMs.
 
 use std::{
     fs,
@@ -14,12 +18,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use kamukkam_core::{FileWitness, IdentityKey, Scope, StoreUrl, Vault};
+use kamukkam_core::{FileWitness, IdentityKey, PublicIdentity, Scope, StoreUrl, Vault};
 
 /// One person's machine: a home directory, and the store it uses.
 struct Machine {
     home: tempfile::TempDir,
     store: String,
+    /// Shared, so that a local store outlives the machine that made it.
+    #[allow(dead_code)]
+    directory: Option<Arc<tempfile::TempDir>>,
+    /// Uses the read-only credentials, if there are any.
+    reader: bool,
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -29,14 +38,73 @@ fn text(bytes: &[u8]) -> String {
 impl Machine {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = match std::env::var("KAMUKKAM_TEST_STORE") {
+        let (store, directory) = match std::env::var("KAMUKKAM_TEST_STORE") {
             Ok(base) => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                format!("{base}/{}-{}", std::process::id(), now.as_nanos())
+                let id = format!("{}-{}", std::process::id(), now.as_nanos());
+                (format!("{base}/{id}"), None)
             }
-            Err(_) => format!("file://{}/store", home.path().display()),
+            Err(_) => {
+                let directory = tempfile::tempdir().unwrap();
+                let store = format!("file://{}", directory.path().display());
+                (store, Some(Arc::new(directory)))
+            }
         };
-        Self { home, store }
+        Self {
+            home,
+            store,
+            directory,
+            reader: false,
+        }
+    }
+
+    /// Another machine for the same store, set up but without access yet.
+    fn vm(&self, label: &str) -> Self {
+        let machine = Self {
+            home: tempfile::tempdir().unwrap(),
+            store: self.store.clone(),
+            directory: self.directory.clone(),
+            reader: true,
+        };
+        machine.ok(&[
+            "identity",
+            "keygen",
+            "--label",
+            label,
+            "--store",
+            &self.store,
+        ]);
+        machine
+    }
+
+    fn public_file(&self) -> String {
+        let path = self.file("config/kamukkam/identity.key.pub");
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Runs `identity add`, as someone who has checked the fingerprint.
+    fn add(&self, label: &str, file: &str, scope: &str) -> Output {
+        let public: PublicIdentity = fs::read_to_string(file).unwrap().parse().unwrap();
+        let fingerprint = public.fingerprint().to_string();
+        self.run(&[
+            "identity",
+            "add",
+            "--label",
+            label,
+            "--pubkey-file",
+            file,
+            "--scope",
+            scope,
+            "--fingerprint",
+            &fingerprint,
+        ])
+    }
+
+    /// Gives a machine access, and has it trust the store.
+    fn onboard(&self, label: &str, machine: &Machine, scope: &str) {
+        let output = self.add(label, &machine.public_file(), scope);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        machine.ok(&["identity", "trust", &trust_code(&output)]);
     }
 
     fn ready() -> Self {
@@ -59,6 +127,11 @@ impl Machine {
         command
             .env("XDG_CONFIG_HOME", self.home.path().join("config"))
             .env("XDG_STATE_HOME", self.home.path().join("state"));
+        if self.reader
+            && let Ok(path) = std::env::var("KAMUKKAM_TEST_READER_CREDENTIALS")
+        {
+            command.env("GOOGLE_APPLICATION_CREDENTIALS", path);
+        }
         command
     }
 
@@ -122,6 +195,12 @@ impl Machine {
         let (store, prefix) = self.store.parse::<StoreUrl>().unwrap().open().unwrap();
         Vault::new(store, prefix, key, Arc::new(FileWitness::new(witness)))
     }
+}
+
+fn trust_code(output: &Output) -> String {
+    let printed = text(&output.stdout);
+    let line = printed.lines().find(|l| l.starts_with("Trust code: "));
+    line.expect(&printed)["Trust code: ".len()..].to_owned()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -379,4 +458,300 @@ fn new_identities_get_access_only_when_approved() {
     assert!(text(&status.stdout).contains("vm still has access but should not"));
     m.ok(&["secret", "reencrypt", "myapp"]);
     m.ok(&["status"]);
+}
+
+#[test]
+fn a_vm_joins_reads_its_secrets_and_leaves() {
+    let dev = Machine::ready();
+    dev.set("myapp/a", b"1");
+    dev.set("private/b", b"2");
+    let vm = dev.vm("vm");
+    assert!(vm.fails(&["secret", "list"]).contains("identity trust"));
+
+    let added = dev.add("vm", &vm.public_file(), "myapp,later");
+    let printed = text(&added.stdout);
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    assert!(
+        printed.contains("Re-encrypted myapp, now at revision 2"),
+        "{printed}"
+    );
+    assert!(!printed.contains("private"), "{printed}");
+    assert!(printed.contains("later does not exist yet"), "{printed}");
+    vm.ok(&["identity", "trust", &trust_code(&added)]);
+
+    assert_eq!(vm.ok(&["secret", "get", "myapp/a"]), b"1");
+    assert_eq!(text(&vm.ok(&["secret", "list"])), "myapp/a\n");
+    vm.fails(&["secret", "get", "private/b"]);
+    vm.ok(&["status"]);
+    // A bundle in scope that is created afterwards needs nothing more.
+    dev.set("later/c", b"3");
+    assert_eq!(vm.ok(&["secret", "get", "later/c"]), b"3");
+    dev.ok(&["status"]);
+
+    let removed = text(&dev.ok(&["identity", "remove", "--label", "vm", "--yes"]));
+    assert!(
+        removed.contains("  myapp/a\n") && removed.contains("  later/c\n"),
+        "{removed}"
+    );
+    assert!(!removed.contains("private"), "{removed}");
+    vm.fails(&["secret", "get", "myapp/a"]);
+    dev.ok(&["status"]);
+    let list = text(&dev.ok(&["identity", "list"]));
+    assert!(
+        list.lines()
+            .any(|l| l.starts_with("vm ") && l.contains("revoked")),
+        "{list}"
+    );
+    assert!(
+        list.lines()
+            .any(|l| l.starts_with("dev ") && l.ends_with("(this identity)"))
+    );
+}
+
+#[test]
+fn adding_needs_the_right_fingerprint() {
+    let dev = Machine::ready();
+    let vm = dev.vm("vm");
+    let file = vm.public_file();
+    let add = [
+        "identity",
+        "add",
+        "--label",
+        "vm",
+        "--pubkey-file",
+        &file,
+        "--scope",
+        "*",
+    ];
+    assert!(dev.fails(&add).contains("--fingerprint"));
+    let wrong = [&add[..], &["--fingerprint", "sha256:00"]].concat();
+    assert!(dev.fails(&wrong).contains("nothing was changed"));
+    assert_eq!(text(&dev.ok(&["identity", "list"])).lines().count(), 2);
+
+    // The fingerprint and public identity are the ones the VM shows.
+    let shown = text(&vm.ok(&["identity", "show"]));
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("Fingerprint: "))
+        .unwrap();
+    let fingerprint = &line["Fingerprint: ".len()..];
+    let public = vm.ok(&["identity", "show", "--public"]);
+    assert_eq!(text(&public), fs::read_to_string(&file).unwrap());
+    let piped = [
+        "identity",
+        "add",
+        "--label",
+        "vm",
+        "--pubkey-file",
+        "-",
+        "--scope",
+        "*",
+        "--fingerprint",
+        fingerprint,
+    ];
+    let output = dev.pipe(&piped, &public);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    // Neither a private key nor half a public identity is accepted.
+    let private = fs::read(vm.file("config/kamukkam/identity.key")).unwrap();
+    let half = text(&public).lines().next().unwrap().to_owned();
+    for bad in [&private[..], half.as_bytes(), b""] {
+        let output = dev.pipe(&piped, bad);
+        let message = text(&output.stderr);
+        assert!(message.contains("not a public identity"), "{message}");
+        assert!(!message.contains("SECRET-KEY"), "{message}");
+    }
+}
+
+#[test]
+fn trust_needs_the_right_code() {
+    let dev = Machine::ready();
+    let vm = dev.vm("vm");
+    let code = trust_code(&dev.add("vm", &vm.public_file(), "*"));
+    let last = if code.ends_with('0') { "1" } else { "0" };
+    let wrong = format!("{}{last}", &code[..code.len() - 1]);
+    assert!(
+        vm.fails(&["identity", "trust", &wrong])
+            .contains("does not match")
+    );
+    assert!(
+        vm.fails(&["identity", "trust", "7-abc"])
+            .contains("invalid trust code")
+    );
+    assert!(vm.fails(&["secret", "list"]).contains("identity trust"));
+    vm.ok(&["identity", "trust", &code]);
+    vm.ok(&["identity", "trust", &code]);
+}
+
+#[test]
+fn interrupted_changes_are_finished_by_running_them_again() {
+    let dev = Machine::ready();
+    for name in ["one/a", "two/a", "three/a"] {
+        dev.set(name, b"x");
+    }
+    let vm = dev.vm("vm");
+    let label = "vm".parse().unwrap();
+
+    // As if stopped after the registry and one bundle.
+    let public = fs::read_to_string(vm.public_file())
+        .unwrap()
+        .parse()
+        .unwrap();
+    block_on(async {
+        let vault = dev.vault();
+        vault
+            .add_identity(&label, &public, &Scope::All)
+            .await
+            .unwrap();
+        vault
+            .reencrypt_bundle(&"two".parse().unwrap())
+            .await
+            .unwrap();
+    });
+    assert!(!dev.run(&["status"]).status.success());
+    dev.onboard("vm", &vm, "*");
+    dev.ok(&["status"]);
+    assert_eq!(text(&vm.ok(&["secret", "list"])).lines().count(), 3);
+
+    block_on(async {
+        let vault = dev.vault();
+        vault.revoke_identity(&label).await.unwrap();
+        vault
+            .reencrypt_bundle(&"two".parse().unwrap())
+            .await
+            .unwrap();
+    });
+    assert!(!dev.run(&["status"]).status.success());
+    let output = text(&dev.ok(&["identity", "remove", "--label", "vm", "--yes"]));
+    assert!(output.contains("Re-encrypted one") && !output.contains("Re-encrypted two"));
+    // The advice on what to rotate covers all of it, not only what was left.
+    assert!(output.contains("  two/a\n"), "{output}");
+    dev.ok(&["status"]);
+}
+
+#[test]
+fn peers_are_limited_by_their_scope() {
+    let dev = Machine::ready();
+    dev.set("myapp/a", b"1");
+    // A second developer, with write access to the bucket but a limited scope.
+    let mut peer = dev.vm("peer");
+    peer.reader = false;
+    dev.onboard("peer", &peer, "myapp");
+    peer.set("myapp/a", b"2");
+    assert_eq!(dev.ok(&["secret", "get", "myapp/a"]), b"2");
+
+    let other = dev.vm("other");
+    let refused = peer.add("other", &other.public_file(), "*");
+    assert!(
+        text(&refused.stderr).contains("cannot grant"),
+        "{refused:?}"
+    );
+    assert!(
+        peer.add("other", &other.public_file(), "myapp")
+            .status
+            .success()
+    );
+    for label in ["dev", "peer"] {
+        peer.fails(&["identity", "remove", "--label", label, "--yes"]);
+    }
+    assert!(
+        dev.fails(&["identity", "remove", "--label", "dev", "--yes"])
+            .contains("itself")
+    );
+    assert!(
+        dev.fails(&["identity", "remove", "--label", "nobody", "--yes"])
+            .contains("does not exist")
+    );
+    assert!(
+        dev.fails(&["identity", "remove", "--label", "peer"])
+            .contains("--yes")
+    );
+
+    // Adding again widens the scope, and a label cannot change hands.
+    assert!(
+        dev.add("peer", &peer.public_file(), "extra")
+            .status
+            .success()
+    );
+    let list = text(&dev.ok(&["identity", "list"]));
+    assert!(list.contains("extra,myapp"), "{list}");
+    let taken = dev.add("peer", &dev.vm("thief").public_file(), "*");
+    assert!(text(&taken.stderr).contains("different keys"));
+}
+
+#[test]
+fn a_recovery_key_restores_access_from_nothing() {
+    let dev = Machine::ready();
+    dev.set("myapp/a", b"1");
+    let safe = tempfile::tempdir().unwrap();
+    let key = safe.path().join("recovery.key");
+    let key = key.to_str().unwrap();
+    dev.ok(&["identity", "keygen", "--label", "recovery", "--output", key]);
+    assert_eq!(mode(Path::new(key)), 0o600);
+    // An existing key is never replaced.
+    dev.fails(&["identity", "keygen", "--label", "recovery", "--output", key]);
+    let code = trust_code(&dev.add("recovery", &format!("{key}.pub"), "*"));
+    // Life goes on, and the saved code must still work.
+    dev.set("myapp/a", b"2");
+    let unused = dev.vm("unused");
+    assert!(
+        dev.add("unused", &unused.public_file(), "myapp")
+            .status
+            .success()
+    );
+
+    // The laptop is lost. All that is left is the key, the code and the URL.
+    let mut laptop = dev.vm("laptop2");
+    laptop.reader = false;
+    drop(dev);
+    let recover = |args: &[&str]| {
+        let output = laptop
+            .command(args)
+            .env("KAMUKKAM_STORE", &laptop.store)
+            .env("KAMUKKAM_IDENTITY_FILE", key)
+            .env("XDG_CONFIG_HOME", safe.path().join("no-config"))
+            .env("XDG_STATE_HOME", safe.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        output
+    };
+    recover(&["identity", "trust", &code]);
+    assert_eq!(recover(&["secret", "get", "myapp/a"]).stdout, b"2");
+    let file = laptop.public_file();
+    let public: PublicIdentity = fs::read_to_string(&file).unwrap().parse().unwrap();
+    let fingerprint = public.fingerprint().to_string();
+    let added = recover(&[
+        "identity",
+        "add",
+        "--label",
+        "laptop2",
+        "--pubkey-file",
+        &file,
+        "--scope",
+        "*",
+        "--fingerprint",
+        &fingerprint,
+    ]);
+    laptop.ok(&["identity", "trust", &trust_code(&added)]);
+    laptop.ok(&["identity", "remove", "--label", "dev", "--yes"]);
+    assert_eq!(laptop.ok(&["secret", "get", "myapp/a"]), b"2");
+    laptop.ok(&["status"]);
+}
+
+#[test]
+fn keygen_does_not_replace_an_identity() {
+    let dev = Machine::ready();
+    let key = fs::read(dev.file("config/kamukkam/identity.key")).unwrap();
+    let again = ["identity", "keygen", "--label", "x", "--store", &dev.store];
+    assert!(dev.fails(&again).contains("already has an identity"));
+    assert_eq!(
+        fs::read(dev.file("config/kamukkam/identity.key")).unwrap(),
+        key
+    );
+    dev.fails(&["identity", "keygen", "--label", "x"]);
 }

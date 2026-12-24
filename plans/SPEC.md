@@ -231,6 +231,8 @@ kamukkam init --store gs://example-secrets/prod --label dev-laptop
 4. Try to create revision 1 again and require the store to reject it. This confirms that create-if-absent works, without leaving a test object behind.
 5. Trust this registry, save the local configuration and recommend adding a recovery key.
 
+The private key is saved before the registry is created. If `init` is interrupted, running it again continues with the same key.
+
 ### 5.2 Recovery key
 
 A recovery key is an ordinary identity with scope `*` whose private key is stored offline:
@@ -239,6 +241,16 @@ A recovery key is an ordinary identity with scope `*` whose private key is store
 kamukkam identity keygen --label recovery --output recovery.key
 kamukkam identity add --label recovery --pubkey-file recovery.key.pub --scope '*'
 ```
+
+Store the key together with the trust code that `identity add` prints, and the store URL. The code keeps working as the registry changes. To recover on a new machine, run `identity keygen` there, then use the recovery key to let it in:
+
+```bash
+export KAMUKKAM_STORE=gs://example-secrets/prod KAMUKKAM_IDENTITY_FILE=recovery.key
+kamukkam identity trust <code>
+kamukkam identity add --label laptop2 --pubkey-file laptop2.pub --scope '*'
+```
+
+Unset both variables afterwards, and finish onboarding the new machine as usual.
 
 Without a recovery key, losing every identity that can read a bundle means losing that bundle permanently.
 
@@ -258,7 +270,7 @@ On a machine that is already onboarded:
 kamukkam identity add --label vm-prod-01 --pubkey-file vm-prod-01.pub --scope myapp
 ```
 
-This shows the fingerprint, which should be compared with the one on the new machine. After confirmation it updates the registry and re-encrypts the bundles in scope. The new identity can read those bundles from the new revisions onwards, but not earlier ones.
+This shows the fingerprint, which should be compared with the one on the new machine. Scripts must pass the expected value with `--fingerprint`. After confirmation it updates the registry and re-encrypts the bundles in scope. The new identity can read those bundles from the new revisions onwards, but not earlier ones.
 
 It then prints a trust code. Back on the new machine:
 
@@ -282,12 +294,12 @@ This marks the identity as revoked, then re-encrypts the registry and each bundl
 
 - refuses to remove the caller, or the last active identity with scope `*`
 - refuses to remove an identity whose scope is wider than the caller's, so the caller can always re-encrypt every affected bundle
-- lists every secret the removed identity could read and recommends rotating it
+- lists the secrets currently in the removed identity's scope, and recommends rotating them
 - reminds the user to remove the identity's bucket access
 
 Removal cannot take back what an identity has already read. Until its bucket access is removed, it can also still download and decrypt old revisions.
 
-If the removed identity writes a bundle at the same moment, that revision may not be accepted afterwards. Re-encryption must then restore the last accepted one, in the same way as a rollback.
+If the removed identity writes a bundle at the same moment, that revision may not be accepted afterwards. Re-encryption then restores the last accepted one, in the same way as a rollback.
 
 ## 6. Bucket permissions
 
@@ -316,12 +328,12 @@ The object store decides who can write. Because revisions are never overwritten,
 
 | Command | Purpose |
 |---|---|
-| `identity keygen --label <name> [--store <url>] [--output <file>]` | Generate a keypair offline |
-| `identity show` | Print the local public identity, fingerprint and current trust code |
+| `identity keygen --label <name> (--store <url> \| --output <file>)` | Generate a keypair offline, to set up this machine or in a separate file |
+| `identity show [--public]` | Print the local public identity, fingerprint and current trust code |
 | `identity trust <code>` | Start trusting a store on a new machine |
 | `identity list` | List identities, scopes and status |
-| `identity add --label <name> --pubkey-file <file\|-> --scope <a,b\|*>` | Onboard an identity |
-| `identity remove --label <name>` | Revoke an identity |
+| `identity add --label <name> --pubkey-file <file\|-> --scope <a,b\|*> [--fingerprint <value>]` | Onboard an identity, or widen its scope |
+| `identity remove --label <name> [--yes]` | Revoke an identity |
 
 ### Secrets
 
@@ -330,12 +342,14 @@ The object store decides who can write. Because revisions are never overwritten,
 | `secret set <bundle>/<key> [--stdin \| --file <path>]` | Create or update a value, prompting without echo by default |
 | `secret get <bundle>/<key>` | Write the exact value to stdout |
 | `secret delete <bundle>/<key>` | Remove a key in a new revision |
-| `secret list [bundle]` | List the readable bundles and their keys |
-| `secret versions <bundle>` | List revisions, with author where readable |
+| `secret list [bundle]` | List keys in the caller's scope as `<bundle>/<key>` |
+| `secret versions <bundle> [--limit <n>]` | List revisions, newest first, with author where readable |
 | `secret rollback <bundle> --to <revision>` | Restore earlier contents as a new revision |
 | `secret reencrypt <bundle> \| --all` | Re-encrypt to the recipients in the registry |
 
 - `set` does not accept a value as an argument, because arguments leak into shell history and process listings.
+- `get` adds a newline only when printing to a terminal.
+- `status` exits with an error if any bundle in scope is unreadable or has the wrong recipients.
 - `--stdin` and `--file` preserve bytes exactly, including any trailing newline.
 - `set` creates the bundle if needed, provided the caller's scope includes it.
 - `delete` does not erase the value from earlier revisions.
@@ -466,7 +480,7 @@ This is how Podman secrets work, and v1 accepts it. kamukkam's responsibility en
 
 The cache is in `~/.cache/kamukkam/` and holds the latest encrypted registry and in-scope bundles, but never plaintext. It can be deleted safely. Files are replaced atomically, and concurrent processes coordinate through a local file lock.
 
-The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/seen.json`. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
+The highest revision and hash seen for the registry and each bundle are kept separately, in `~/.local/state/kamukkam/stores/<id>/seen.json`, with one directory for each store URL. This is what the machine trusts. If it is lost, the machine needs a new trust code. If it is damaged, kamukkam stops with an error instead of starting again without protection.
 
 A removed host can still decrypt what is in its cache.
 
@@ -504,7 +518,8 @@ lookup_timeout = "5s"
 failure_backoff = "30s"
 ```
 
-- `KAMUKKAM_STORE`, `KAMUKKAM_IDENTITY_FILE` and `KAMUKKAM_CONFIG` override the file.
+- `KAMUKKAM_STORE` and `KAMUKKAM_IDENTITY_FILE` override the file. `KAMUKKAM_CONFIG` chooses another file. With the first two set, no file is needed.
+- `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are respected, on macOS as well as Linux.
 - Store URLs can be `gs://`, `s3://` or `file://`.
 - Cloud credentials are never stored in this file.
 - On GCS, developers use Application Default Credentials and VMs use their attached service account. `object_store` supports both.
@@ -558,17 +573,21 @@ Payloads, encryption, signatures, revisions, conflict handling and validation, t
 
 **Done when:** concurrent writers lose no updates, and copied, renamed, rolled-back or forged objects are rejected.
 
-### M2: Secrets on GCS
+### M2: Secrets on GCS (done, 2026-12-24)
 
 `init`, `status` and all `secret` commands, using GCS.
 
-**Done when:** a developer can manage secrets with only the permissions in section 6.
+**Done when:** a developer can manage secrets with only the permissions in section 6. Checked by running the command line tests against a GCS bucket with a service account that had only `objectViewer` and `objectCreator`:
 
-### M3: Identities
+```bash
+KAMUKKAM_TEST_STORE=gs://bucket/prefix cargo test -p kamukkam-cli
+```
+
+### M3: Identities (done, 2026-12-24)
 
 `identity` commands, re-encryption, drift reporting and recovery keys.
 
-**Done when:** a removed identity cannot decrypt new revisions, an interrupted add or remove can be completed by rerunning it, and the recovery key can restore access.
+**Done when:** a removed identity cannot decrypt new revisions, an interrupted add or remove can be completed by rerunning it, and the recovery key can restore access. Checked on GCS with a read-only service account in the role of the VM, named by `KAMUKKAM_TEST_READER_CREDENTIALS`.
 
 ### M4: Hosts
 

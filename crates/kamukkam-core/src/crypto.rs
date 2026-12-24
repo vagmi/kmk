@@ -250,8 +250,16 @@ impl fmt::Debug for PublicKey {
 }
 
 /// `sha256:` followed by the hash of a public identity.
+///
+/// Any text can be parsed. One that is not a real fingerprint matches nothing.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Fingerprint(String);
+
+impl From<String> for Fingerprint {
+    fn from(value: String) -> Self {
+        Self(value.trim().to_ascii_lowercase())
+    }
+}
 
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

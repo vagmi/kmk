@@ -152,6 +152,22 @@ impl Scope {
     }
 }
 
+impl std::str::FromStr for Scope {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim() {
+            "*" => Ok(Self::All),
+            "" => Err(Error::InvalidScope),
+            names => names
+                .split(',')
+                .map(|name| name.trim().parse())
+                .collect::<Result<_>>()
+                .map(Self::Bundles),
+        }
+    }
+}
+
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -543,6 +559,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&all).unwrap(), "\"*\"");
         assert_eq!(serde_json::to_string(&some).unwrap(), "[\"myapp\"]");
         // A name that looks like a wildcard must not become one.
+        for text in ["*", "myapp", "a,b"] {
+            assert_eq!(text.parse::<Scope>().unwrap().to_string(), text);
+        }
+        for bad in ["", " ", ",", "a,", "a,*", "a b"] {
+            assert!(bad.parse::<Scope>().is_err(), "{bad:?}");
+        }
         for bad in ["\"myapp\"", "[\"*\"]", "null", "true"] {
             assert!(serde_json::from_str::<Scope>(bad).is_err(), "{bad}");
         }

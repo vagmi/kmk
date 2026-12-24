@@ -11,6 +11,8 @@ pub enum Error {
         value: String,
         expected: &'static str,
     },
+    #[error("invalid scope: expected * or bundle names separated by commas")]
+    InvalidScope,
     #[error("invalid store URL {url:?}: {reason}")]
     InvalidStoreUrl { url: String, reason: &'static str },
     #[error("invalid revision {0}")]

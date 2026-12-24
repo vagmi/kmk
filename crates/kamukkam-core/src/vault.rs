@@ -350,6 +350,27 @@ impl Vault {
             .await
     }
 
+    /// Re-encrypts a bundle after `removed` was revoked.
+    ///
+    /// If the removed identity wrote a revision too late for it to be accepted,
+    /// this restores the last one that was.
+    pub async fn reencrypt_after_removal(
+        &self,
+        name: &BundleName,
+        removed: &IdentityEntry,
+    ) -> Result<WriteOutcome> {
+        match (
+            self.reencrypt_bundle(name).await,
+            removed.signed_until.get(name),
+        ) {
+            (Err(Error::Untrusted { .. }), Some(last)) => {
+                self.rollback_bundle(name, *last, &NewRecipients::AllowAny)
+                    .await
+            }
+            (result, _) => result,
+        }
+    }
+
     /// Writes the contents of an earlier revision as the next one.
     ///
     /// This also repairs a bundle whose newest revision is damaged or was
@@ -605,8 +626,8 @@ impl Vault {
             identities,
         };
         registry
-            .check()
-            .and_then(|()| registry.check_follows(&current))
+            .check_follows(&current)
+            .and_then(|()| registry.check())
             .map_err(Error::InvalidRegistryChange)?;
         let recipients: Vec<PublicIdentity> = registry
             .active()

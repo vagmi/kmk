@@ -1,11 +1,11 @@
 use std::{env, process::ExitCode};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use futures::{StreamExt, stream};
 use kamukkam_core::{Error, IdentityKey, Label, StoreUrl};
 
 use crate::{
-    config::{self, Config, Locations},
+    config::{self, Locations},
     message,
 };
 
@@ -51,15 +51,7 @@ pub async fn init(store: StoreUrl, label: Label) -> Result<ExitCode> {
         Err(error) => return Err(error.into()),
     };
 
-    let config = Config {
-        store: store.to_string(),
-        label: label.clone(),
-        identity_file: std::path::absolute(&path)?
-            .to_str()
-            .context("the identity file path is not valid text")?
-            .to_owned(),
-    };
-    config::write_config(&locations.config, &config)?;
+    config::write_config(&locations.config, &config::settings(&store, &label, &path)?)?;
 
     println!("Created a store at {store}");
     println!("Identity:      {label}");
@@ -67,7 +59,9 @@ pub async fn init(store: StoreUrl, label: Label) -> Result<ExitCode> {
     println!("Private key:   {}", path.display());
     println!("Configuration: {}", locations.config.display());
     println!();
-    println!("This key is the only way to read the store. Keep a backup of it offline.");
+    println!("This key is the only way to read the store. Add a recovery key now:");
+    println!("  kamukkam identity keygen --label recovery --output recovery.key");
+    println!("  kamukkam identity add --label recovery --pubkey-file recovery.key.pub --scope '*'");
     Ok(ExitCode::SUCCESS)
 }
 

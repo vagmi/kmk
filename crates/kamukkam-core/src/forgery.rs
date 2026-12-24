@@ -372,3 +372,25 @@ async fn deleting_a_forgery_restores_normal_use() {
     let read = w.vault.bundle(&name("myapp")).await.unwrap().unwrap();
     assert_eq!(read.secrets, secrets("good"));
 }
+
+#[tokio::test]
+async fn removal_repairs_a_late_write_by_the_removed_identity() {
+    let w = world().await;
+    let registry = w.vault.revoke_identity(&label("vm")).await.unwrap();
+    let removed = &registry.identities[&label("vm")];
+    w.plant(&w.next_bundle("myapp", "vm").await, &w.vm).await;
+    w.assert_bundle_untrusted("myapp").await;
+
+    for _ in 0..2 {
+        // Running it twice must not change anything the second time.
+        let outcome = w
+            .vault
+            .reencrypt_after_removal(&name("myapp"), removed)
+            .await
+            .unwrap();
+        assert_eq!(outcome.revision, revision(3));
+    }
+    let read = w.vault.bundle(&name("myapp")).await.unwrap().unwrap();
+    assert_eq!(read.secrets, secrets("good"));
+    assert_eq!(read.recipients.len(), 1);
+}

@@ -1,6 +1,7 @@
 //! The `kamukkam` command.
 
 mod config;
+mod identity;
 mod input;
 mod message;
 mod secret;
@@ -9,7 +10,7 @@ mod setup;
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
-use kamukkam_core::{BundleName, Error, KeyName, Label, Revision, StoreUrl};
+use kamukkam_core::{Anchor, BundleName, Error, KeyName, Label, Revision, Scope, StoreUrl};
 
 /// Encrypted secrets on object storage, for Podman and people.
 #[derive(Parser)]
@@ -32,9 +33,60 @@ enum Command {
     },
     /// Check the store, this identity, and who can read each bundle
     Status,
+    /// Manage who can use the store
+    #[command(subcommand)]
+    Identity(IdentityCommand),
     /// Read and change secrets
     #[command(subcommand)]
     Secret(SecretCommand),
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Create a key for this machine, or into a file. Does not contact the store
+    Keygen {
+        /// A name for the identity
+        #[arg(long)]
+        label: Label,
+        /// Set this machine up to use a store
+        #[arg(long, required_unless_present = "output")]
+        store: Option<StoreUrl>,
+        /// Write the key to this file instead, such as for a recovery key
+        #[arg(long, value_name = "PATH", conflicts_with = "store")]
+        output: Option<PathBuf>,
+    },
+    /// Show this machine's identity
+    Show {
+        /// Print only the public identity, for `identity add`
+        #[arg(long)]
+        public: bool,
+    },
+    /// Start trusting the store on this machine, with the code from `identity add`
+    Trust { code: Anchor },
+    /// List every identity
+    List,
+    /// Give another machine or person access, or widen the access they have
+    Add {
+        #[arg(long)]
+        label: Label,
+        /// The file holding the public identity, or - for standard input
+        #[arg(long, value_name = "PATH")]
+        pubkey_file: PathBuf,
+        /// Bundles separated by commas, or * for all. They need not exist yet
+        #[arg(long)]
+        scope: Scope,
+        /// Continue without asking, if the fingerprint is this one
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Take away an identity's access. This is permanent
+    Remove {
+        #[arg(long)]
+        label: Label,
+        /// Do not ask first
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,15 +208,22 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
     match command {
         Command::Init { store, label } => setup::init(store, label).await,
         Command::Status => setup::status().await,
+        Command::Identity(command) => identity::run(command).await,
         Command::Secret(command) => secret::run(command).await,
     }
 }
 
 fn hint(error: &Error) -> Option<&'static str> {
     Some(match error {
+        Error::NotTrusted => {
+            "run `kamukkam identity trust <code>`, with the code that `kamukkam identity add` printed"
+        }
+        Error::AnchorMismatch => {
+            "check the code and the store; if both are right, someone may have replaced the store"
+        }
         Error::NotInitialised => "run `kamukkam init` to create a store here",
         Error::NotARecipient { .. } => {
-            "someone who can read it must run `kamukkam secret reencrypt`, if this identity should have access"
+            "if this identity should have access, someone who has it must run `kamukkam identity add` or `kamukkam secret reencrypt`"
         }
         Error::NewRecipients(_) => {
             "rerun in a terminal to review them, or pass --allow-new-recipients"
