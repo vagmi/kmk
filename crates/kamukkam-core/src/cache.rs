@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Revision, Seen, Stream, crypto::sha256};
+use crate::{BundleName, Revision, Seen, Stream, crypto::sha256};
 
 /// The newest encrypted objects this machine has accepted, kept as files.
 ///
@@ -60,6 +60,19 @@ impl Cache {
             return None;
         }
         Some(bytes)
+    }
+
+    /// The bundles that may have a copy, in order.
+    pub fn bundles(&self) -> Vec<BundleName> {
+        let Ok(folders) = fs::read_dir(self.directory.join("bundles")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<BundleName> = folders
+            .flatten()
+            .filter_map(|folder| folder.file_name().to_str()?.parse().ok())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Removes revisions older than the one in use.

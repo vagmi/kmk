@@ -292,6 +292,19 @@ impl Vault {
         Ok(Some(signed.payload))
     }
 
+    /// The bundles in this identity's scope that [`Self::cached_bundle`] may have,
+    /// according to the last registry this machine accepted.
+    pub fn cached_bundle_names(&self) -> Result<Vec<BundleName>> {
+        let Some((revision, bytes)) = self.log.cached(&Stream::Registry)? else {
+            return Ok(Vec::new());
+        };
+        let registry: Registry = self.open(&Stream::Registry, revision, &bytes)?.payload;
+        let (_, entry) = registry.find_active(&self.public)?;
+        let mut names = self.log.cached_bundles();
+        names.retain(|name| entry.scope.includes(name));
+        Ok(names)
+    }
+
     /// A specific revision of a bundle, which may be an old one.
     pub async fn bundle_at(&self, name: &BundleName, revision: Revision) -> Result<Bundle> {
         let stream = Stream::Bundle(name.clone());

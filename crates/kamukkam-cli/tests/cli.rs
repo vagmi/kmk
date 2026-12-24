@@ -1385,13 +1385,7 @@ fn exec_uses_the_saved_copy_when_offline() {
         return;
     }
     m.set("KEY", b"1");
-    let offline = |args: &[&str]| {
-        let mut command = m.command(args);
-        for name in ["HTTPS_PROXY", "HTTP_PROXY"] {
-            command.env(name, "http://127.0.0.1:9");
-        }
-        command.env("NO_PROXY", "").output().unwrap()
-    };
+    let offline = |args: &[&str]| unplug(&mut m.command(args)).output().unwrap();
     let output = offline(&["env", "exec", "printenv", "KEY"]);
     assert_eq!(output.stdout, b"1\n", "{output:?}");
     assert!(text(&output.stderr).contains("saved copy of myapp, revision 1"));
@@ -1409,4 +1403,343 @@ fn exec_uses_the_saved_copy_when_offline() {
             .status
             .success()
     );
+}
+
+/// Commands that stand in for Podman and systemd, for one machine.
+struct Host<'a> {
+    machine: &'a Machine,
+    bin: PathBuf,
+}
+
+impl<'a> Host<'a> {
+    fn new(machine: &'a Machine) -> Self {
+        let bin = machine.file("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand-ins");
+        for (from, to) in [
+            ("podman", "podman"),
+            ("systemctl", "systemctl"),
+            ("systemctl", "loginctl"),
+        ] {
+            fs::copy(source.join(from), bin.join(to)).unwrap();
+        }
+        Self { machine, bin }
+    }
+
+    fn with_path(&self, mut command: Command) -> Command {
+        let path = std::env::var("PATH").unwrap();
+        command.env("PATH", format!("{}:{path}", self.bin.display()));
+        command
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        self.with_path(self.machine.command(args))
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Runs `podman sync`, and returns what it printed.
+    fn sync(&self) -> String {
+        let output = self.run(&["podman", "sync"]);
+        assert!(output.status.success(), "{output:?}");
+        text(&output.stdout)
+    }
+
+    /// Registers a secret without going through kamukkam.
+    fn create(&self, name: &str, program: &str, label: &str) {
+        let mut command = self.with_path(Command::new(self.bin.join("podman")));
+        command.args(["secret", "create", "--driver", "shell"]);
+        for option in ["list", "lookup", "store", "delete"] {
+            command.args(["--driver-opts", &format!("{option}={program}")]);
+        }
+        if !label.is_empty() {
+            command.args(["--label", label]);
+        }
+        command.args([name, "-"]).stdin(Stdio::null());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn registration(&self, name: &str) -> PathBuf {
+        self.bin.join("secrets").join(name)
+    }
+
+    fn option(&self, name: &str, option: &str) -> String {
+        fs::read_to_string(self.registration(name).join(option)).unwrap()
+    }
+
+    /// Every registration, in order.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.bin.join("secrets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Runs the registered lookup command the way Podman does.
+    fn container_reads(&self, name: &str, offline: bool) -> Output {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &self.option(name, "lookup")])
+            .env("SECRET_ID", "0123456789abcdef")
+            .stdin(Stdio::null())
+            .current_dir(self.machine.home.path());
+        for (name, value) in self.machine.command(&[]).get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        if offline {
+            unplug(&mut command);
+        }
+        command.output().unwrap()
+    }
+}
+
+/// Makes every network store impossible to reach.
+fn unplug(command: &mut Command) -> &mut Command {
+    for name in ["HTTPS_PROXY", "HTTP_PROXY"] {
+        command.env(name, "http://127.0.0.1:9");
+    }
+    command.env("NO_PROXY", "")
+}
+
+#[test]
+fn podman_gets_every_secret_in_scope() {
+    let dev = Machine::ready();
+    let binary: Vec<u8> = (0..=255).collect();
+    dev.set("myapp/db_password", b"one");
+    dev.set("myapp/keystore", &binary);
+    dev.set("other/token", b"private");
+    let vm = dev.vm("vm");
+    dev.onboard("vm", &vm, "myapp");
+    let host = Host::new(&vm);
+    host.create("theirs", "/bin/cat", "");
+
+    let printed = host.sync();
+    assert_eq!(printed, "added myapp.db_password\nadded myapp.keystore\n");
+    assert_eq!(
+        host.names(),
+        ["myapp.db_password", "myapp.keystore", "theirs"]
+    );
+    assert_eq!(
+        host.option("myapp.db_password", "label"),
+        "io.kamukkam.managed=true"
+    );
+    assert_eq!(host.container_reads("myapp.keystore", false).stdout, binary);
+
+    // Nothing to do, so nothing is registered again.
+    let log = host.bin.join("podman.log");
+    fs::remove_file(&log).unwrap();
+    assert_eq!(host.sync(), "2 already up to date\n");
+    assert!(!fs::read_to_string(&log).unwrap().contains("create"));
+
+    // A new value needs no sync. New and deleted keys do.
+    dev.set("myapp/db_password", b"two");
+    let output = host.container_reads("myapp.db_password", false);
+    assert_eq!(output.stdout, b"two", "{output:?}");
+    dev.set("myapp/new", b"n");
+    dev.ok(&["secret", "delete", "myapp/keystore"]);
+    let printed = host.sync();
+    assert!(printed.contains("added myapp.new"), "{printed}");
+    assert!(printed.contains("removed myapp.keystore"), "{printed}");
+    assert_eq!(host.names(), ["myapp.db_password", "myapp.new", "theirs"]);
+    assert!(
+        vm.fails(&["podman", "lookup", "myapp/keystore"])
+            .contains("has no key keystore")
+    );
+    vm.fails(&["podman", "lookup", "other/token"]);
+}
+
+/// Podman runs lookups wherever `podman` was run, which may be inside a project.
+#[test]
+fn podman_lookups_ignore_projects_and_overrides() {
+    let m = Machine::ready();
+    m.set("myapp/key", b"right");
+    fs::write(
+        m.file("kamukkam.toml"),
+        "store = \"file:///nonexistent\"\nbundle = \"myapp\"\n",
+    )
+    .unwrap();
+    let output = m
+        .command(&["podman", "lookup", "myapp/key"])
+        .env("KAMUKKAM_STORE", "file:///nonexistent")
+        .env("KAMUKKAM_IDENTITY_FILE", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"right", "{output:?}");
+    assert!(
+        m.fails(&["podman", "lookup", "key"])
+            .contains("<bundle>/<key>")
+    );
+}
+
+#[test]
+fn podman_sync_only_changes_its_own_registrations() {
+    let m = Machine::ready();
+    m.set("myapp/a", b"1");
+    m.set("myapp/b", b"2");
+    m.set("myapp/c", b"3");
+    let host = Host::new(&m);
+    let ours = "io.kamukkam.managed=true";
+    host.create("myapp.a", "/bin/cat", "");
+    host.create("myapp.b", "/bin/cat", ours);
+    host.create("gone.x", "/bin/cat", ours);
+    host.create("kept.x", "/bin/cat", "io.kamukkam.managed=false");
+    // From a kmk that has since moved, so Podman cannot run its delete command.
+    for name in ["myapp.b", "gone.x"] {
+        fs::write(
+            host.registration(name).join("delete"),
+            "/nonexistent/kmk podman delete",
+        )
+        .unwrap();
+    }
+
+    let output = host.run(&["podman", "sync"]);
+    assert!(!output.status.success());
+    let (printed, errors) = (text(&output.stdout), text(&output.stderr));
+    assert!(
+        errors.contains("error: myapp.a: Podman already has"),
+        "{errors}"
+    );
+    // One problem does not hold up the rest.
+    assert_eq!(
+        printed, "updated myapp.b\nadded myapp.c\nremoved gone.x\n",
+        "{errors}"
+    );
+    assert_eq!(host.option("myapp.a", "lookup"), "/bin/cat");
+    assert_eq!(host.container_reads("myapp.b", false).stdout, b"2");
+    assert_eq!(host.names(), ["kept.x", "myapp.a", "myapp.b", "myapp.c"]);
+}
+
+/// Damages a bundle by writing to the store directly, so it needs a local one.
+#[test]
+fn podman_sync_leaves_unreadable_bundles_registered() {
+    let m = Machine::ready();
+    let Some(directory) = m.directory.clone() else {
+        eprintln!("skipped: not a local store");
+        return;
+    };
+    m.set("bad/key", b"1");
+    m.set("good/key", b"2");
+    let host = Host::new(&m);
+    host.sync();
+    let junk = directory.path().join("bundles/bad/00000002.age");
+    fs::write(junk, "junk").unwrap();
+    m.set("good/more", b"3");
+
+    let output = host.run(&["podman", "sync"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("error: bad: "), "{output:?}");
+    assert_eq!(host.names(), ["bad.key", "good.key", "good.more"]);
+    // The store answered, so the copy must not hide the problem.
+    let output = host.container_reads("bad.key", false);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+/// Needs a store that is reached over the network, like the other offline test.
+#[test]
+fn podman_works_from_saved_copies_when_offline() {
+    let dev = Machine::ready();
+    if dev.store.starts_with("file:") {
+        eprintln!("skipped: not a network store");
+        return;
+    }
+    dev.set("myapp/a", b"1");
+    dev.set("myapp/b", b"2");
+    let vm = dev.vm("vm");
+    dev.onboard("vm", &vm, "myapp");
+    let host = Host::new(&vm);
+    host.sync();
+
+    // As after a boot without a network, and with one registration lost.
+    fs::remove_dir_all(host.registration("myapp.b")).unwrap();
+    host.create("old.x", "/bin/cat", "io.kamukkam.managed=true");
+    let output = unplug(&mut host.command(&["podman", "sync"]))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // There may be more in the store, so nothing is removed.
+    assert_eq!(host.names(), ["myapp.a", "myapp.b", "old.x"]);
+    let output = host.container_reads("myapp.a", true);
+    assert_eq!(output.stdout, b"1", "{output:?}");
+    assert!(text(&output.stderr).contains("using the saved copy of myapp, revision"));
+
+    // For a while, the store is not tried, even though it is back. The settings
+    // make sure that a slow test does not outlast it.
+    let config = vm.file("config/kamukkam/config.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    let pause = |length: &str| {
+        let podman = format!("{settings}\n[podman]\nfailure_backoff = \"{length}\"\n");
+        fs::write(&config, podman).unwrap();
+    };
+    dev.set("myapp/a", b"changed");
+    pause("60m");
+    let output = host.container_reads("myapp.a", false);
+    assert_eq!(output.stdout, b"1", "{output:?}");
+    assert!(text(&output.stderr).contains("not tried"), "{output:?}");
+    pause("0s");
+    let output = host.container_reads("myapp.a", false);
+    assert_eq!(output.stdout, b"changed", "{output:?}");
+    // Reaching the store ended the pause.
+    pause("60m");
+    let output = host.container_reads("myapp.a", false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    fs::remove_dir_all(vm.file("cache")).unwrap();
+    let output = host.container_reads("myapp.a", true);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("no saved copy of myapp"));
+}
+
+#[test]
+fn podman_install_sets_up_systemd() {
+    let m = Machine::ready();
+    m.set("myapp/a", b"1");
+    let host = Host::new(&m);
+    for _ in 0..2 {
+        let output = host.run(&["podman", "install"]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(host.names(), ["myapp.a"]);
+    let service = m.file("config/systemd/user/kamukkam-sync.service");
+    let unit = fs::read_to_string(&service).unwrap();
+    let start = format!("\nExecStart={} podman sync\n", env!("CARGO_BIN_EXE_kmk"));
+    assert!(unit.contains(&start), "{unit}");
+    let log = fs::read_to_string(host.bin.join("system.log")).unwrap();
+    let once = "systemctl --user daemon-reload\n\
+                systemctl --user enable --now kamukkam-sync.timer\n\
+                loginctl enable-linger\n";
+    assert_eq!(log, once.repeat(2));
+
+    // Someone's own unit is not replaced.
+    fs::write(&service, "[Unit]\n").unwrap();
+    let output = host.run(&["podman", "install"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&service).unwrap(), "[Unit]\n");
+}
+
+#[test]
+fn podman_settings_are_checked() {
+    let m = Machine::ready();
+    m.set("myapp/a", b"1");
+    let config = m.file("config/kamukkam/config.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    for (line, good) in [
+        ("lookup_timeout = \"20s\"", true),
+        ("lookup_timeout = \"20\"", false),
+        ("lookup_time = \"20s\"", false),
+    ] {
+        fs::write(&config, format!("{settings}\n[podman]\n{line}\n")).unwrap();
+        let output = m.run(&["podman", "lookup", "myapp/a"]);
+        assert_eq!(output.status.success(), good, "{line}: {output:?}");
+    }
 }

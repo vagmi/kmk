@@ -394,6 +394,7 @@ trust = "7-3f2a9c5e08955075d9aeba7debd69269"
 
 | Command | Purpose |
 |---|---|
+| `podman install` | Run `podman sync`, then set up systemd to repeat it (section 8.4) |
 | `podman sync` | Refresh the cache and Podman's secret registrations |
 | `podman lookup <bundle>/<key>` | Return one value to Podman |
 | `podman list`, `podman store`, `podman delete` | Complete Podman's driver interface (section 8.2) |
@@ -431,6 +432,13 @@ Podman stores only the name and commands. The payload is a placeholder.
 
 `podman sync` is safe to rerun. It adds missing registrations, replaces outdated ones, and removes managed registrations whose keys no longer exist. It only changes secrets carrying the kamukkam label, and reports an error if an unmanaged secret has the same name.
 
+- One bad bundle or secret does not hold up the others, but the command then exits with an error. What an unreadable bundle has registered is left alone.
+- If the store cannot be reached, it registers what is in the cache and removes nothing, because there may be more in the store.
+- Podman runs the registered delete command before it removes a secret, and gives up if that fails. If `kmk` has moved since, `podman sync` registers the secret again with the current path before removing it.
+- The path of `kmk` goes into shell commands and unit files, so it cannot contain spaces or special characters.
+
+Podman 4.9 or later is required. Debian 12 has 4.3, which has neither `podman secret create --replace` nor Quadlet.
+
 Changing a value does not require a new registration. Adding a key does.
 
 ### 8.3 Lookup
@@ -438,9 +446,10 @@ Changing a value does not require a new registration. Adding a key does.
 `podman lookup` writes only the raw value to stdout, and errors to stderr. Because Podman holds a lock while it runs, the command:
 
 - must never call Podman, which would deadlock
-- must finish quickly, with a default limit of 5 seconds on object store access
+- must finish quickly, with a default limit of 5 seconds on object store access, even when there is nothing cached
+- must use the host's own configuration file, and ignore `KAMUKKAM_STORE`, `KAMUKKAM_IDENTITY_FILE` and any `kamukkam.toml`, because Podman runs it in any directory and with any environment. `podman sync` does the same
 
-It uses the current revision from the store. If the store cannot be reached, it uses the encrypted cache and prints a warning. After a failed connection, further lookups go straight to the cache for 30 seconds. Each lookup is a separate process, so this state is kept in the cache directory. A container with many secrets then does not wait for each one.
+It uses the current revision from the store. If the store cannot be reached, it uses the encrypted cache and prints a warning. After a failed connection, further lookups go straight to the cache for 30 seconds, and so do those after a `podman sync` that could not connect. Each lookup is a separate process, so this state is kept in the cache directory. A container with many secrets then does not wait for each one.
 
 Permission errors, failed validation and missing keys are errors, and do not fall back to the cache.
 
@@ -473,17 +482,18 @@ WantedBy=default.target
 ```ini
 # ~/.config/systemd/user/kamukkam-sync.service
 [Unit]
-Description=Synchronise kamukkam secrets
+Description=Synchronise kamukkam secrets with Podman
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/kmk podman sync
+TimeoutStartSec=2min
 ```
 
 ```ini
 # ~/.config/systemd/user/kamukkam-sync.timer
 [Unit]
-Description=Synchronise kamukkam secrets periodically
+Description=Synchronise kamukkam secrets with Podman periodically
 
 [Timer]
 OnBootSec=1min
@@ -493,7 +503,9 @@ OnUnitActiveSec=15min
 WantedBy=timers.target
 ```
 
-The user needs lingering enabled (`loginctl enable-linger`) for services to start at boot.
+`kmk podman install` writes the service and the timer, enables the timer, and enables lingering, which the user needs for services to start at boot. It runs `podman sync` first, so that problems show at once. It can be rerun, for example after `kmk` has moved, but does not replace unit files that it did not write.
+
+From Podman 5.3, Quadlet makes each service wait up to 90 seconds for the network at boot, which delays an offline start but does not prevent it. `DefaultDependencies=false` in the `[Quadlet]` section turns this off. Some systems wait by themselves: Ubuntu 24.04 on GCE, booted without a network card, was still waiting for the network after 7 minutes, before any user services had started.
 
 Quadlet creates a new container each time the service starts. To use a rotated secret, restart the service. kamukkam does not restart services itself.
 
@@ -553,7 +565,8 @@ failure_backoff = "30s"
 ```
 
 - The store comes from `KAMUKKAM_STORE`, then the project's `kamukkam.toml`, then this file.
-- `KAMUKKAM_STORE` and `KAMUKKAM_IDENTITY_FILE` override the file. `KAMUKKAM_CONFIG` chooses another file. With the first two set, no file is needed.
+- `[podman]` is optional, and these are its defaults. Times are whole numbers of `ms`, `s` or `m`.
+- `KAMUKKAM_STORE` and `KAMUKKAM_IDENTITY_FILE` override the file, except for the `podman` commands (section 8.3). `KAMUKKAM_CONFIG` chooses another file. With the first two set, no file is needed.
 - `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are respected, on macOS as well as Linux.
 - Store URLs can be `gs://bucket/prefix`, `s3://bucket/prefix` or `file:///directory`.
 - S3 stores can also have a `region`, and an `endpoint` for other servers that speak S3. Both are separate settings here and in `kamukkam.toml`. In `KAMUKKAM_STORE` they follow the URL, as in `s3://bucket/prefix?endpoint=http://host:port&region=<region>`. `AWS_ENDPOINT_URL` is ignored. The endpoint is part of a store's identity for local trust, and the region is not.
@@ -647,13 +660,37 @@ S3 URLs, the AWS credential chain, and an example that uses SeaweedFS as its buc
 KAMUKKAM_TEST_STORE='s3://bucket/prefix?endpoint=http://localhost:8333' cargo test -p kamukkam-cli
 ```
 
-### M4: Hosts
+### M3.7: Joining, offline use and releases (done, 2026-12-24)
 
-`podman` commands, cache and systemd units.
+- The trust code is kept in `kamukkam.toml`, so teammates and recovery keys need no separate step.
+- The encrypted cache (section 8.6), with `env exec`, `env export` and the shell hook falling back to it.
+- The command is named `kmk`.
+- CI on static musl builds with SeaweedFS, and the release workflow (section 11).
+
+### M4: Hosts (done, 2026-12-24)
+
+The commands are written. The command line tests pass on GCS and SeaweedFS, with a stand-in for Podman. Separately, the commands were run with real containers on Podman 4.9.3, 5.4.2 and 5.7.1, as root inside containers.
+
+Rootless Quadlets were then tested on GCE VMs with a read-only service account, running Debian 13 (Podman 5.4.2, systemd 257) and Ubuntu 24.04 (Podman 4.9.3):
+
+- Following the README from `keygen` to a running service works, and `podman install` can enable lingering without root
+- The service has a rotated value after a restart, and starts again after a crash
+- Without a network card, the service starts from the cache, 19 seconds after boot. Debian needed `DefaultDependencies=false` for that, and took 107 seconds without it. Ubuntu needed cloud-init and `systemd-networkd-wait-online` turned off
+- A lookup takes 117 to 141 ms with the store, and 30 to 42 ms from the cache during the pause after a failure
+
+- [x] `podman lookup`, with the fallback from `env exec`, and the 30 second pause after a failed connection kept in the cache directory (section 8.3)
+- [x] `podman list`, `store` and `delete` as no-ops
+- [x] `podman sync`: fill the cache for every bundle in scope, then add, replace and remove registrations. It must work from the cache when offline, and never touch secrets without the kamukkam label
+- [x] The `[podman]` settings in section 10
+- [x] The systemd units in section 8.4, and `podman install` to set them up
+- [x] Documentation for hosts in the README
+- [x] Tests with a stand-in for the `podman` command, so that CI covers registration
+- [x] On real VMs: rootless Quadlet with `type=env` and `type=mount`, rotation, a crash, a boot with no network at all, a second Podman version, and lookup time from inside GCP
+- [x] The command line tests again on GCS, for the first time since the trust code and cache were added
 
 **Done when:** a Quadlet service on GCE uses its secrets, picks up a rotation on restart, and survives a reboot with no network. The minimum supported Podman version is also documented.
 
-### M5: AWS
+### M5: AWS (next)
 
 Amazon S3 itself and EC2: the create-only bucket policy, SSO and instance roles.
 

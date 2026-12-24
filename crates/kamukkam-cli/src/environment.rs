@@ -10,7 +10,6 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitCode},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -25,6 +24,7 @@ use crate::{
     config::{self, Locations},
     dotenv::is_variable_name,
     message,
+    offline::{self, Attempt, PATIENCE},
     project::{self, FILE_NAME, Project},
 };
 
@@ -55,29 +55,20 @@ pub async fn run(command: EnvCommand) -> Result<ExitCode> {
     }
 }
 
-/// How long to wait for the store when there is a saved copy to use instead.
-const PATIENCE: Duration = Duration::from_secs(5);
-
 /// Reads the newest revision, or the saved one if the store cannot be reached.
 async fn read(vault: &Vault, name: &BundleName) -> Result<Bundle> {
-    let missing = || Error::BundleNotFound(name.clone());
-    let live = vault.bundle(name);
     // Problems with the copy do not matter unless it is needed.
     let Some(saved) = vault.cached_bundle(name).ok().flatten() else {
-        return Ok(live.await?.ok_or_else(missing)?);
+        let bundle = vault.bundle(name).await?;
+        return Ok(bundle.ok_or_else(|| Error::BundleNotFound(name.clone()))?);
     };
-    let reason = match tokio::time::timeout(PATIENCE, live).await {
-        Err(_) => "object store: no answer".to_owned(),
-        Ok(Err(error)) if error.is_unreachable() => message::describe(&error.into()),
-        Ok(result) => return Ok(result?.ok_or_else(missing)?),
-    };
-    eprintln!("warning: {reason}");
-    eprintln!(
-        "warning: using the saved copy of {name}, revision {} from {}",
-        saved.revision,
-        saved.updated_at.format("%Y-%m-%d %H:%M UTC")
-    );
-    Ok(saved)
+    Ok(match offline::bundle(vault, name, PATIENCE).await? {
+        Attempt::Done(bundle) => bundle,
+        Attempt::Unreachable(reason) => {
+            offline::warn(&saved, &reason);
+            saved
+        }
+    })
 }
 
 async fn load(bundle: &BundleName) -> Result<Variables> {

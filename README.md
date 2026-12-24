@@ -14,7 +14,7 @@ No `.env` file to ask for, and none to leak. The command is called `kmk`, becaus
 
 > kamukkam is new and has not had an independent security review. Secrets can be kept in Google Cloud Storage, or in anything that works like Amazon S3.
 
-**Contents:** [Try it](#try-it-with-two-containers) · [Install](#install) · [Set up a project](#set-up-a-project) · [Join a project](#join-a-project) · [Amazon S3 and local buckets](#amazon-s3-and-local-buckets) · [Everyday use](#everyday-use) · [When someone leaves](#when-someone-leaves) · [Troubleshooting](#troubleshooting)
+**Contents:** [Try it](#try-it-with-two-containers) · [Install](#install) · [Set up a project](#set-up-a-project) · [Join a project](#join-a-project) · [Amazon S3 and local buckets](#amazon-s3-and-local-buckets) · [Everyday use](#everyday-use) · [Servers with Podman](#servers-with-podman) · [When someone leaves](#when-someone-leaves) · [Troubleshooting](#troubleshooting)
 
 ## Try it with two containers
 
@@ -322,6 +322,74 @@ kmk identity add --label bob --pubkey-file bob.pub --scope myapp-staging
 
 Adding someone again, with the same key, widens their access. It never takes any away.
 
+## Servers with Podman
+
+A Linux server can give secrets to its [Podman](https://podman.io) containers directly. It needs Podman 4.9 or later, and has its own key, like a teammate. It only ever reads from the bucket, and its containers can start while the bucket is unreachable.
+
+**1. Let the server read the bucket.** On Google Cloud, give the VM's service account the `objectViewer` role, and nothing more:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://acme-secrets \
+  --member=serviceAccount:web@acme.iam.gserviceaccount.com --role=roles/storage.objectViewer
+```
+
+**2. On the server,** install `kmk` in `/usr/local/bin`. Then, as the user that runs the containers, create a key:
+
+```bash
+kmk identity keygen --label web-1 --store gs://acme-secrets/prod
+kmk identity show --public > web-1.pub
+```
+
+**3. On your machine,** copy `web-1.pub` over and add it. Compare the fingerprint with the one the server printed:
+
+```bash
+kmk identity add --label web-1 --pubkey-file web-1.pub --scope myapp
+```
+
+**4. On the server,** enter the trust code this printed, and connect Podman:
+
+```bash
+kmk identity trust 7-3f2a9c...
+kmk podman install
+```
+
+Podman now has every secret the server may read, named `<bundle>.<key>`. A systemd timer looks for new and deleted ones every 15 minutes, and `kmk podman sync` does it straight away.
+
+**5. Use them** in a Quadlet file, such as `~/.config/containers/systemd/myapp.container`:
+
+```ini
+[Unit]
+Wants=kamukkam-sync.service
+After=kamukkam-sync.service
+
+[Container]
+Image=ghcr.io/acme/myapp:latest
+Secret=myapp.DATABASE_URL,type=env,target=DATABASE_URL
+Secret=myapp.TLS_KEY,type=mount,target=/run/secrets/tls.key,mode=0400
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start myapp
+```
+
+`podman run --secret myapp.DATABASE_URL,type=env,target=DATABASE_URL ...` works too.
+
+From version 5.3, Podman waits up to 90 seconds for a network when the server boots. To start without one straight away, add this to the file:
+
+```ini
+[Quadlet]
+DefaultDependencies=false
+```
+
+After you change a value, restart the service to use it: `systemctl --user restart myapp`. While a container exists, Podman keeps its secrets unencrypted in that user's home folder, so give the account to nobody else.
+
 ## When someone leaves
 
 ```bash
@@ -372,13 +440,15 @@ If you do not have the project either, you also need the store's address and a t
 | `this identity cannot decrypt ...` | Ask someone with access to run `kmk identity add` for you, with a scope that includes this bundle. |
 | `Access denied` or `no credentials found` | This is about the bucket, not kamukkam. Check your access to it, and that you are signed in to Google Cloud or AWS. |
 | `... is not allowed yet` | Check `kamukkam.toml`, then run `kmk env allow`. |
+| `Podman already has a secret with this name` | It was made without kamukkam. Remove it with `podman secret rm`, then run `kmk podman sync`. |
+| `no secret with name or id` from Podman | Run `kmk podman sync`. If the secret is still missing, check the server's scope with `kmk status`. |
 | Your app still has an old value | Restart it. With the shell hook, run `kmk env reload` first. |
 | `the trust code does not match this store` | Check with your teammates before doing anything else. The `trust` line may have been copied from another project, or someone may have replaced the store. |
 | `... no longer has access to the store` | Someone removed you. To return, you need a new key and a new label. |
 
 `kmk status` checks your setup, and that everyone's access is up to date. Every command explains itself with `--help`.
 
-You can work offline. `kmk env exec` and the shell hook use the last values this machine saw, which are kept encrypted, and tell you when they do. Other commands need to reach the bucket.
+You can work offline. `kmk env exec`, the shell hook and Podman use the last values this machine saw, which are kept encrypted, and tell you when they do. Other commands need to reach the bucket.
 
 For how it works and what it protects against, see the [specification](plans/SPEC.md).
 

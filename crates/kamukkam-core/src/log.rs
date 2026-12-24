@@ -64,6 +64,11 @@ impl RevisionLog {
             .map(|bytes| (seen.revision, bytes.into())))
     }
 
+    /// The bundles this machine may have a copy of.
+    pub fn cached_bundles(&self) -> Vec<BundleName> {
+        self.cache.as_ref().map(Cache::bundles).unwrap_or_default()
+    }
+
     fn directory(&self, stream: &Stream) -> Path {
         match stream {
             Stream::Registry => self.prefix.clone().join(REGISTRY),

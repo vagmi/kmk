@@ -6,6 +6,8 @@ mod environment;
 mod identity;
 mod input;
 mod message;
+mod offline;
+mod podman;
 mod project;
 mod secret;
 mod setup;
@@ -47,6 +49,9 @@ enum Command {
     /// Read and change secrets
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// Make secrets available to Podman containers on this machine
+    #[command(subcommand)]
+    Podman(PodmanCommand),
 }
 
 /// Which store to use. A kamukkam.toml in the project can say this instead.
@@ -229,6 +234,28 @@ enum SecretCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PodmanCommand {
+    /// Sync now, and set up systemd to do it at boot and every 15 minutes
+    Install,
+    /// Register every secret in scope with Podman, as <bundle>.<key>
+    Sync,
+    /// Called by Podman for the value of a secret
+    Lookup {
+        /// <bundle>/<key>
+        path: SecretPath,
+    },
+    /// Called by Podman, which keeps its own list
+    #[command(hide = true)]
+    List,
+    /// Called by Podman when a secret is registered
+    #[command(hide = true)]
+    Store,
+    /// Called by Podman when a registration is removed
+    #[command(hide = true)]
+    Delete,
+}
+
 #[derive(Args)]
 #[group(multiple = false)]
 struct Source {
@@ -309,6 +336,7 @@ async fn run(command: Command) -> anyhow::Result<ExitCode> {
         Command::Env(command) => environment::run(command).await,
         Command::Identity(command) => identity::run(command).await,
         Command::Secret(command) => secret::run(command).await,
+        Command::Podman(command) => podman::run(command).await,
     }
 }
 

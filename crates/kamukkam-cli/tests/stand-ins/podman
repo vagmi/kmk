@@ -1,0 +1,95 @@
+#!/bin/sh
+# Stands in for Podman in the tests, as far as kamukkam uses it. Like the real one,
+# it keeps its own list of secrets, and runs the commands registered with them.
+# Behaviour was compared with Podman 4.9.3, 5.4.2 and 5.7.1.
+here=${0%/*}
+secrets=$here/secrets
+mkdir -p "$secrets"
+echo "$*" >>"$here/podman.log"
+
+fail() {
+  echo "Error: $*" >&2
+  exit 125
+}
+
+# Prints the name of a secret, given its name or ID.
+find_secret() {
+  for d in "$secrets"/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/}
+    if [ "${d##*/}" = "$1" ] || [ "$(cat "$d/id")" = "$1" ]; then
+      echo "${d##*/}"
+      return
+    fi
+  done
+  return 1
+}
+
+# Runs the registered delete command, then forgets the secret.
+forget() {
+  SECRET_ID=$(cat "$secrets/$1/id") sh -c "$2" || fail "deleting secret $1"
+  rm -r "${secrets:?}/${1:?}"
+}
+
+[ "$1" = secret ] || fail "unexpected command: $*"
+action=$2
+shift 2
+case $action in
+ls)
+  [ "$*" = "--format {{.ID}}" ] || fail "unexpected arguments: $*"
+  for d in "$secrets"/*/; do
+    [ ! -d "$d" ] || cat "$d/id"
+  done
+  ;;
+inspect)
+  [ $# -gt 0 ] || fail "requires at least 1 arg(s)"
+  separator="["
+  for wanted in "$@"; do
+    name=$(find_secret "$wanted") || fail "no secret with name or id \"$wanted\""
+    d=$secrets/$name
+    printf '%s{"ID":"%s","CreatedAt":"2026-12-24T12:00:00Z","Spec":{"Name":"%s",' \
+      "$separator" "$(cat "$d/id")" "$name"
+    printf '"Driver":{"Name":"shell","Options":{"list":"%s","lookup":"%s","store":"%s","delete":"%s"}},' \
+      "$(cat "$d/list")" "$(cat "$d/lookup")" "$(cat "$d/store")" "$(cat "$d/delete")"
+    if [ -s "$d/label" ]; then
+      label=$(cat "$d/label")
+      printf '"Labels":{"%s":"%s"}}}' "${label%%=*}" "${label#*=}"
+    else
+      printf '"Labels":{}}}'
+    fi
+    separator=","
+  done
+  echo "]"
+  ;;
+create)
+  new=$(mktemp -d "$here/new.XXXXXX")
+  replace=
+  : >"$new/label"
+  while [ $# -gt 2 ]; do
+    case $1 in
+    --replace) replace=1 ;;
+    --driver) [ "$2" = shell ] || fail "unexpected driver $2"; shift ;;
+    --driver-opts) printf %s "${2#*=}" >"$new/${2%%=*}"; shift ;;
+    --label) printf %s "$2" >"$new/label"; shift ;;
+    *) fail "unexpected argument $1" ;;
+    esac
+    shift
+  done
+  [ "$2" = - ] || fail "expected the secret on standard input"
+  if [ -d "$secrets/$1" ]; then
+    [ "$replace" ] || fail "$1: secret name in use"
+    # The real one also uses the new command here, not the one it replaces.
+    forget "$1" "$(cat "$new/delete")"
+  fi
+  id=${new##*.}
+  echo "$id" >"$new/id"
+  SECRET_ID=$id sh -c "$(cat "$new/store")" || fail "storing secret $1"
+  mv "$new" "$secrets/$1"
+  echo "$id"
+  ;;
+rm)
+  name=$(find_secret "$1") || fail "no secret with name or id \"$1\""
+  forget "$name" "$(cat "$secrets/$name/delete")"
+  ;;
+*) fail "unexpected action $action" ;;
+esac

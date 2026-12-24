@@ -5,13 +5,14 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use kamukkam_core::{
     Error, FileWitness, IdentityKey, Label, StoreUrl, Vault, secrecy::ExposeSecret,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -27,6 +28,46 @@ pub struct Config {
     region: Option<String>,
     pub label: Label,
     pub identity_file: String,
+    /// Only ever written by hand.
+    #[serde(default, skip_serializing)]
+    pub podman: PodmanSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodmanSettings {
+    /// How long a lookup may wait for the store.
+    #[serde(deserialize_with = "duration")]
+    pub lookup_timeout: Duration,
+    /// How long to leave the store alone after failing to reach it.
+    #[serde(deserialize_with = "duration")]
+    pub failure_backoff: Duration,
+}
+
+impl Default for PodmanSettings {
+    fn default() -> Self {
+        Self {
+            lookup_timeout: Duration::from_secs(5),
+            failure_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_duration(&text)
+        .ok_or_else(|| de::Error::custom(format!("expected a time such as \"5s\", got {text:?}")))
+}
+
+fn parse_duration(text: &str) -> Option<Duration> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
+    let number: u64 = number.parse().ok()?;
+    match unit {
+        "ms" => Some(Duration::from_millis(number)),
+        "s" => Some(Duration::from_secs(number)),
+        "m" => Some(Duration::from_secs(number.checked_mul(60)?)),
+        _ => None,
+    }
 }
 
 impl Config {
@@ -116,11 +157,14 @@ impl Locations {
         }
     }
 
+    fn cache(&self, store: &StoreUrl) -> PathBuf {
+        self.cache.join(directory_name(store))
+    }
+
     pub async fn vault(&self, store: &StoreUrl, key: IdentityKey) -> Result<Vault> {
         let (objects, prefix) = store.open().await?;
         let witness = Arc::new(self.witness(store)?);
-        Ok(Vault::new(objects, prefix, key, witness)
-            .with_cache(self.cache.join(directory_name(store))))
+        Ok(Vault::new(objects, prefix, key, witness).with_cache(self.cache(store)))
     }
 }
 
@@ -172,12 +216,7 @@ pub async fn session() -> Result<Session> {
 pub async fn session_without_trust() -> Result<Session> {
     let locations = Locations::find()?;
     let config = locations.load()?;
-    let missing = || {
-        format!(
-            "this machine has no identity yet ({} does not exist); to join a team, run `kmk identity keygen --label <name>`, or to create a store, `kmk init`",
-            locations.config.display()
-        )
-    };
+    let missing = || no_identity(&locations);
     let (store, source) = if let Some(store) = non_empty("KAMUKKAM_STORE") {
         let store = store.to_str().context("KAMUKKAM_STORE is not valid text")?;
         (store.parse()?, StoreSource::Environment)
@@ -196,13 +235,58 @@ pub async fn session_without_trust() -> Result<Session> {
         (Some(path), None) => path.clone(),
         (_, config) => locations.identity_file(config.as_ref().with_context(missing)?)?,
     };
-    let key = read_identity(&path)?
-        .with_context(|| format!("the identity file {} does not exist", path.display()))?;
     Ok(Session {
-        vault: locations.vault(&store, key).await?,
+        vault: locations.vault(&store, existing_identity(&path)?).await?,
         store,
         source,
     })
+}
+
+fn no_identity(locations: &Locations) -> String {
+    format!(
+        "this machine has no identity yet ({} does not exist); to join a team, run `kmk identity keygen --label <name>`, or to create a store, `kmk init`",
+        locations.config.display()
+    )
+}
+
+/// What the Podman commands need.
+pub struct Host {
+    pub vault: Vault,
+    pub settings: PodmanSettings,
+    pub state: PathBuf,
+    /// The encrypted copies from this store.
+    pub cache: PathBuf,
+}
+
+/// Opens this machine's own store, without contacting it.
+///
+/// Podman runs lookups in any directory, and with any environment. Nearby projects
+/// and overrides must not change which store they use, so neither counts here.
+pub async fn host() -> Result<Host> {
+    let locations = Locations::find()?;
+    let config = locations.load()?.with_context(|| no_identity(&locations))?;
+    let store = config.store()?;
+    let key = existing_identity(&expand_home(&config.identity_file)?)?;
+    Ok(Host {
+        vault: locations.vault(&store, key).await?,
+        settings: config.podman,
+        cache: locations.cache(&store),
+        state: locations.state,
+    })
+}
+
+fn existing_identity(path: &Path) -> Result<IdentityKey> {
+    read_identity(path)?
+        .with_context(|| format!("the identity file {} does not exist", path.display()))
+}
+
+/// Where systemd looks for a user's own units.
+pub fn user_units() -> Result<PathBuf> {
+    let config = match non_empty("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
+        Some(path) => path,
+        None => home()?.join(".config"),
+    };
+    Ok(config.join("systemd/user"))
 }
 
 pub fn create_private_directory(path: &Path) -> Result<()> {
@@ -281,6 +365,7 @@ pub fn settings(store: &StoreUrl, label: &Label, path: &Path) -> Result<Config> 
             .to_str()
             .context("the identity file path is not valid text")?
             .to_owned(),
+        podman: PodmanSettings::default(),
     })
 }
 
@@ -290,4 +375,28 @@ pub fn write_config(path: &Path, config: &Config) -> Result<()> {
     }
     fs::write(path, toml::to_string(config)?)
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_duration("5s"), Some(Duration::from_secs(5)));
+        assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+        for bad in [
+            "",
+            "5",
+            "s",
+            "-5s",
+            "5 s",
+            "1.5s",
+            "5h",
+            "99999999999999999999s",
+        ] {
+            assert_eq!(parse_duration(bad), None, "{bad:?}");
+        }
+    }
 }
