@@ -1,6 +1,6 @@
 use object_store::client::{HttpError, HttpErrorKind};
 
-use crate::{BundleName, KeyName, Label, Revision, Stream};
+use crate::{BundleName, KeyName, Label, Revision, Stream, aws::CredentialsError};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -135,6 +135,9 @@ impl Error {
         };
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
         while let Some(error) = cause {
+            if let Some(error) = error.downcast_ref::<CredentialsError>() {
+                return matches!(error, CredentialsError::Unreachable(_));
+            }
             if let Some(error) = error.downcast_ref::<HttpError>() {
                 return matches!(
                     error.kind(),

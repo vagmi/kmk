@@ -40,6 +40,10 @@ fn describe_store_error(error: &Error) -> Option<String> {
 }
 
 fn summarise(message: &str) -> String {
+    // What S3 does when asked in the wrong region.
+    if message.contains("redirect without LOCATION") {
+        return "this bucket is in another AWS region; set the right one as `region` beside the store, or with --region".to_owned();
+    }
     let Some((status, body)) = message
         .split_once("<?xml")
         .or(message.split_once("<Error>"))
@@ -83,5 +87,7 @@ mod tests {
             "503 Unavailable"
         );
         assert_eq!(summarise("Connection refused"), "Connection refused");
+        let redirect = "Received redirect without LOCATION, this normally indicates ...";
+        assert!(summarise(redirect).contains("another AWS region"));
     }
 }

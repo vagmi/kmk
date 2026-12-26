@@ -3,7 +3,7 @@
 **Status:** Draft
 **Language:** Rust (single binary)
 **Runs on:** Linux hosts with rootless Podman and systemd Quadlets; developer machines on macOS and Linux
-**First target:** GCS and GCE. S3 works with SeaweedFS, and AWS itself is still to be tested
+**Stores:** Google Cloud Storage, Amazon S3, and servers that speak S3 such as SeaweedFS
 
 ## 1. Overview
 
@@ -24,6 +24,7 @@
 - Roles or administrators (section 5)
 - Keeping Podman's own copies of secrets off disk
 - Dynamic or short-lived credentials
+- Supporting AWS SSO (IAM Identity Center). The AWS library may accept it, but it is not tested
 - Hiding bundle names, revision counts, object sizes or timestamps from someone who can list the bucket
 
 ## 2. Concepts
@@ -572,7 +573,8 @@ failure_backoff = "30s"
 - S3 stores can also have a `region`, and an `endpoint` for other servers that speak S3. Both are separate settings here and in `kamukkam.toml`. In `KAMUKKAM_STORE` they follow the URL, as in `s3://bucket/prefix?endpoint=http://host:port&region=<region>`. `AWS_ENDPOINT_URL` is ignored. The endpoint is part of a store's identity for local trust, and the region is not.
 - Cloud credentials are never stored in this file.
 - On GCS, developers use Application Default Credentials and VMs use their attached service account. `object_store` supports both.
-- On S3, credentials come from the standard AWS chain: environment variables, local profiles (`AWS_PROFILE`), SSO and instance roles. `object_store` does not read AWS profiles itself, so the `aws-config` crate resolves credentials and passes them in through `AmazonS3Builder::with_credentials`.
+- On S3, credentials come from the standard AWS chain: environment variables, local profiles (`AWS_PROFILE`) and instance roles. `object_store` does not read AWS profiles itself, so the `aws-config` crate resolves credentials and passes them in through `AmazonS3Builder::with_credentials`.
+- If the service that provides AWS credentials cannot be reached, the store counts as unreachable, and the cache can be used. The exception is the EC2 metadata service on a machine that is not an EC2 instance, where it only means that nobody has signed in. The hardware vendor in `/sys/class/dmi/id` tells the two apart.
 - kamukkam refuses to use a private key file that other users can read.
 
 ## 11. Implementation
@@ -690,9 +692,15 @@ Rootless Quadlets were then tested on GCE VMs with a read-only service account, 
 
 **Done when:** a Quadlet service on GCE uses its secrets, picks up a rotation on restart, and survives a reboot with no network. The minimum supported Podman version is also documented.
 
-### M5: AWS (next)
+### M5: AWS (done, 2026-12-24)
 
-Amazon S3 itself and EC2: the create-only bucket policy, SSO and instance roles.
+Amazon S3 itself and EC2: the create-only bucket policy and instance roles.
+
+- [x] The command line tests on S3 in a region other than the default, with a role that can only create objects, and a read-only role in place of VMs, named by `KAMUKKAM_TEST_READER_PROFILE`. Both were assumed through AWS profiles
+- [x] The policy in the README refuses to replace or delete an object, even without kamukkam
+- [x] The M4 checks on EC2, with only an instance role: Debian 13 (Podman 5.4.2) and Ubuntu 24.04 (Podman 4.9.3). A lookup takes 107 to 132 ms
+- [x] A boot without a network card. The service started within 8 seconds from the cache, with cloud-init turned off, which otherwise held up the boot for more than 4 minutes. This needed the change to credential errors in section 10
+- [x] Traffic that is dropped without an answer: the first lookup takes 1 to 5 seconds, and those after it about 20 ms
 
 **Done when:** the M2 to M4 checks pass on AWS.
 

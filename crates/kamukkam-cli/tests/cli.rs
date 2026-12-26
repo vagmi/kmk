@@ -7,7 +7,8 @@
 //! bucket is deleted afterwards.
 //!
 //! `KAMUKKAM_TEST_READER_CREDENTIALS` can then name a Google credentials file
-//! with read-only access, to use on the machines that stand in for VMs.
+//! with read-only access, to use on the machines that stand in for VMs. On S3,
+//! `KAMUKKAM_TEST_READER_PROFILE` names an AWS profile for the same purpose.
 
 use std::{
     fs,
@@ -166,6 +167,11 @@ impl Machine {
             && let Ok(path) = std::env::var("KAMUKKAM_TEST_READER_CREDENTIALS")
         {
             command.env("GOOGLE_APPLICATION_CREDENTIALS", path);
+        }
+        if self.reader
+            && let Ok(profile) = std::env::var("KAMUKKAM_TEST_READER_PROFILE")
+        {
+            command.env("AWS_PROFILE", profile);
         }
         command
     }
@@ -826,12 +832,13 @@ fn a_project_file_supplies_the_store_and_bundle() {
     let m = project();
     let written = fs::read_to_string(m.file("kamukkam.toml")).unwrap();
     let url: StoreUrl = m.store.parse().unwrap();
-    let endpoint = url
-        .endpoint()
-        .map_or(String::new(), |e| format!("endpoint = \"{e}\"\n"));
+    let line = |name: &str, value: Option<&str>| {
+        value.map_or(String::new(), |value| format!("{name} = \"{value}\"\n"))
+    };
+    let options = line("endpoint", url.endpoint()) + &line("region", url.region());
     let code = m.shown_code();
     let expected = format!(
-        "store = \"{}\"\n{endpoint}bundle = \"myapp\"\ntrust = \"{code}\"\n",
+        "store = \"{}\"\n{options}bundle = \"myapp\"\ntrust = \"{code}\"\n",
         url.url()
     );
     assert_eq!(written, expected);
@@ -1214,6 +1221,9 @@ fn init_shows_the_file_it_creates_or_uses_the_one_there() {
     ];
     if let Some(endpoint) = url.endpoint() {
         args.extend(["--endpoint", endpoint]);
+    }
+    if let Some(region) = url.region() {
+        args.extend(["--region", region]);
     }
     let shown = text(&m.ok(&args));
     let written = fs::read_to_string(m.file("kamukkam.toml")).unwrap();

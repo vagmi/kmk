@@ -216,7 +216,25 @@ region = "eu-west-1"
 bundle = "myapp"
 ```
 
-kamukkam finds your AWS sign-in the usual way: `AWS_PROFILE`, `aws sso login`, environment variables, or the role of the machine. Everyone needs `s3:ListBucket`, `s3:GetObject` and `s3:PutObject` on the bucket.
+kamukkam finds your AWS sign-in the usual way: `AWS_PROFILE`, environment variables, or the role of the machine. Give everyone who changes secrets a policy like this. It lets them add objects, but never replace or delete one, so nobody can destroy your history:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::acme-secrets" },
+    { "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::acme-secrets/*" },
+    {
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-secrets/*",
+      "Condition": { "Null": { "s3:if-none-match": "false" } }
+    }
+  ]
+}
+```
+
+Servers only read, so leave out the last statement for them.
 
 **A bucket on your own machine or network.** Servers such as [SeaweedFS](https://github.com/seaweedfs/seaweedfs) work the same way. Start one:
 
@@ -333,6 +351,8 @@ gcloud storage buckets add-iam-policy-binding gs://acme-secrets \
   --member=serviceAccount:web@acme.iam.gserviceaccount.com --role=roles/storage.objectViewer
 ```
 
+On AWS, give the EC2 instance a role with the first two statements of the [policy above](#amazon-s3-and-local-buckets). In the next step, use the `s3://` address and add `--region`.
+
 **2. On the server,** install `kmk` in `/usr/local/bin`. Then, as the user that runs the containers, create a key:
 
 ```bash
@@ -388,6 +408,8 @@ From version 5.3, Podman waits up to 90 seconds for a network when the server bo
 DefaultDependencies=false
 ```
 
+The server itself may also wait. Many cloud images do not finish starting without a network, because of cloud-init.
+
 After you change a value, restart the service to use it: `systemctl --user restart myapp`. While a container exists, Podman keeps its secrets unencrypted in that user's home folder, so give the account to nobody else.
 
 ## When someone leaves
@@ -438,7 +460,8 @@ If you do not have the project either, you also need the store's address and a t
 | A Git conflict on the `trust` line | Two people were added at once. Keep the line whose code starts with the higher number. |
 | `using the saved copy` | The bucket could not be reached, so you have the last values this machine saw. |
 | `this identity cannot decrypt ...` | Ask someone with access to run `kmk identity add` for you, with a scope that includes this bundle. |
-| `Access denied` or `no credentials found` | This is about the bucket, not kamukkam. Check your access to it, and that you are signed in to Google Cloud or AWS. |
+| `Access denied` or `no AWS credentials found` | This is about the bucket, not kamukkam. Check your access to it, and that you are signed in to Google Cloud or AWS. |
+| `this bucket is in another AWS region` | Add the bucket's `region` below `store` in `kamukkam.toml`. |
 | `... is not allowed yet` | Check `kamukkam.toml`, then run `kmk env allow`. |
 | `Podman already has a secret with this name` | It was made without kamukkam. Remove it with `podman secret rm`, then run `kmk podman sync`. |
 | `no secret with name or id` from Podman | Run `kmk podman sync`. If the secret is still missing, check the server's scope with `kmk status`. |

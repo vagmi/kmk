@@ -1,17 +1,12 @@
 use std::{fmt, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use object_store::{
-    CredentialProvider, ObjectStore, RetryConfig,
-    aws::{AmazonS3Builder, AwsCredential},
-    gcp::GoogleCloudStorageBuilder,
-    local::LocalFileSystem,
-    path::Path,
+    ObjectStore, RetryConfig, aws::AmazonS3Builder, gcp::GoogleCloudStorageBuilder,
+    local::LocalFileSystem, path::Path,
 };
 use url::Url;
 
-use crate::{Error, Result};
+use crate::{Error, Result, aws};
 
 /// Where a store is: `gs://bucket/prefix`, `s3://bucket/prefix` or
 /// `file:///directory`.
@@ -107,7 +102,7 @@ impl StoreUrl {
     ///
     /// On GCS this finds credentials in the usual places: `GOOGLE_*` variables,
     /// Application Default Credentials, then the VM's service account. On S3 it
-    /// uses the standard AWS chain, including profiles and SSO.
+    /// uses the standard AWS chain, including profiles and instance roles.
     pub async fn open(&self) -> Result<(Arc<dyn ObjectStore>, Path)> {
         match &self.location {
             Location::Gcs { bucket, prefix } => {
@@ -123,16 +118,12 @@ impl StoreUrl {
                 endpoint,
                 region,
             } => {
-                let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-                let region = region
-                    .clone()
-                    .or_else(|| config.region().map(ToString::to_string))
-                    .unwrap_or_else(|| "us-east-1".to_owned());
+                let (region, credentials) = aws::settings(region.as_deref()).await;
                 let mut builder = AmazonS3Builder::new()
                     .with_bucket_name(bucket)
                     .with_region(region)
                     .with_retry(retry())
-                    .with_credentials(Arc::new(AwsChain(config.credentials_provider())));
+                    .with_credentials(Arc::new(credentials));
                 if let Some(endpoint) = endpoint {
                     builder = builder
                         .with_endpoint(endpoint)
@@ -153,37 +144,6 @@ fn retry() -> RetryConfig {
         max_retries: 5,
         retry_timeout: Duration::from_secs(30),
         ..RetryConfig::default()
-    }
-}
-
-/// Lends the AWS credential chain to `object_store`, which does not read
-/// profiles itself. The chain does its own caching and renewal.
-#[derive(Debug)]
-struct AwsChain(Option<SharedCredentialsProvider>);
-
-#[async_trait]
-impl CredentialProvider for AwsChain {
-    type Credential = AwsCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        let failed =
-            |source: Box<dyn std::error::Error + Send + Sync>| object_store::Error::Generic {
-                store: "S3",
-                source,
-            };
-        let provider = self
-            .0
-            .as_ref()
-            .ok_or_else(|| failed("no AWS credentials are configured".into()))?;
-        let found = provider
-            .provide_credentials()
-            .await
-            .map_err(|error| failed(error.into()))?;
-        Ok(Arc::new(AwsCredential {
-            key_id: found.access_key_id().to_owned(),
-            secret_key: found.secret_access_key().to_owned(),
-            token: found.session_token().map(str::to_owned),
-        }))
     }
 }
 

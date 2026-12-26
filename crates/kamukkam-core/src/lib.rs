@@ -11,6 +11,7 @@
 //! [`Vault`] is the entry point.
 
 mod anchor;
+mod aws;
 mod backend;
 mod cache;
 mod crypto;
